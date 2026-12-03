@@ -254,19 +254,19 @@ Konfigurasi yang tidak valid membuat proses keluar dengan kode 1 dan pesan di st
 
 ## Beberapa provider (multi-provider)
 
-Satu server bisa melayani sampai 10 provider (misalnya AWS S3 dan Cloudflare R2 atau MinIO). Tiap provider punya bucket, endpoint, dan credential **sendiri**, tetapi **struktur folder sama**: `S3_ROOT_PREFIX` atau `S3_ROOT_PREFIXES` berlaku global untuk semua provider, jadi path relatif yang sama menunjuk file di tiap provider. Server tidak menyinkronkan atau membandingkan isi antar provider.
+Satu server bisa melayani sampai 10 provider (misalnya AWS S3 dan Linode Object Storage atau MinIO). Tiap provider punya bucket, endpoint, dan credential **sendiri**, tetapi **struktur folder sama**: `S3_ROOT_PREFIX` atau `S3_ROOT_PREFIXES` berlaku global untuk semua provider, jadi path relatif yang sama menunjuk file di tiap provider. Server tidak menyinkronkan atau membandingkan isi antar provider.
 
 ```bash
-S3_PROVIDERS=aws,r2
+S3_PROVIDERS=aws,linode
 S3_ROOT_PREFIX=claude-workspace/
 S3_AWS_BUCKET=my-bucket
 S3_AWS_REGION=ap-southeast-1
 S3_AWS_PROFILE=mcp-s3
-S3_R2_BUCKET=my-r2-bucket
-S3_R2_REGION=auto
-S3_R2_ENDPOINT_URL=https://<account>.r2.cloudflarestorage.com
-S3_R2_ACCESS_KEY_ID=...
-S3_R2_SECRET_ACCESS_KEY=...
+S3_LINODE_BUCKET=my-linode-bucket
+S3_LINODE_REGION=id-cgk-1
+S3_LINODE_ENDPOINT_URL=https://id-cgk-1.linodeobjects.com
+S3_LINODE_ACCESS_KEY_ID=...
+S3_LINODE_SECRET_ACCESS_KEY=...
 ```
 
 - Nama provider: `[a-z0-9-]{1,32}`, unik; `public` dicadangkan. Variabel per provider memakai prefix `S3_<NAMA>_` (uppercase, `-` menjadi `_`): `BUCKET` (wajib), `REGION` (wajib), `ENDPOINT_URL`, `FORCE_PATH_STYLE`, `PUBLIC_ENDPOINT_URL`, `ACCESS_KEY_ID`, `SECRET_ACCESS_KEY` (rahasia, tidak pernah di-log), `PROFILE`.

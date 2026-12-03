@@ -273,7 +273,7 @@ export type Config = Omit<Parsed, "legacy" | "providerNames"> & {
   publicEndpoint: string | undefined;
 };
 
-/** Environment variable prefix of a provider: "r2-eu" becomes "S3_R2_EU_". */
+/** Environment variable prefix of a provider: "linode-sg" becomes "S3_LINODE_SG_". */
 export function providerEnvPrefix(name: string): string {
   return `S3_${name.toUpperCase().replaceAll("-", "_")}_`;
 }

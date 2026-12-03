@@ -12,18 +12,18 @@ const SEC_B = "sekret-value-bbbb-0987654321";
 
 type Env = Record<string, string | undefined>;
 
-/** Two valid providers: "aws" (default credential chain) and "r2" (explicit credentials, custom endpoint). */
+/** Two valid providers: "aws" (default credential chain) and "linode" (explicit credentials, custom endpoint). */
 function multi(overrides: Env = {}): Env {
   return {
-    S3_PROVIDERS: "aws,r2",
+    S3_PROVIDERS: "aws,linode",
     S3_ROOT_PREFIX: ROOT,
     S3_AWS_BUCKET: "bucket-aws-private",
     S3_AWS_REGION: "eu-west-1",
-    S3_R2_BUCKET: "bucket-r2-private",
-    S3_R2_REGION: "auto",
-    S3_R2_ENDPOINT_URL: "https://acct.r2.example.com",
-    S3_R2_ACCESS_KEY_ID: KEY_B,
-    S3_R2_SECRET_ACCESS_KEY: SEC_B,
+    S3_LINODE_BUCKET: "bucket-linode-private",
+    S3_LINODE_REGION: "auto",
+    S3_LINODE_ENDPOINT_URL: "https://acct.linode.example.com",
+    S3_LINODE_ACCESS_KEY_ID: KEY_B,
+    S3_LINODE_SECRET_ACCESS_KEY: SEC_B,
     ...overrides,
   };
 }
@@ -45,7 +45,7 @@ function expectIssue(err: ConfigError, text: string): void {
 /** Issue text must never echo any secret or configured value. */
 function expectNoValues(err: ConfigError): void {
   const all = `${err.message}\n${err.issues.join("\n")}\n${JSON.stringify(err)}`;
-  for (const v of [KEY_A, SEC_A, KEY_B, SEC_B, "bucket-aws-private", "bucket-r2-private", "acct.r2.example.com"]) {
+  for (const v of [KEY_A, SEC_A, KEY_B, SEC_B, "bucket-aws-private", "bucket-linode-private", "acct.linode.example.com"]) {
     expect(all).not.toContain(v);
   }
 }
@@ -75,9 +75,9 @@ describe("single provider (S3_PROVIDERS unset)", () => {
 describe("S3_PROVIDERS: names", () => {
   it("loads two providers in order with their own settings", () => {
     const c = loadConfig(multi());
-    expect(c.providers.map((p) => p.name)).toEqual(["aws", "r2"]);
+    expect(c.providers.map((p) => p.name)).toEqual(["aws", "linode"]);
     expect(c.providers[0]).toMatchObject({ bucket: "bucket-aws-private", region: "eu-west-1", endpoint: undefined });
-    expect(c.providers[1]).toMatchObject({ bucket: "bucket-r2-private", region: "auto", endpoint: "https://acct.r2.example.com" });
+    expect(c.providers[1]).toMatchObject({ bucket: "bucket-linode-private", region: "auto", endpoint: "https://acct.linode.example.com" });
     expect(c.rootPrefix).toBe(ROOT);
     expect(c.bucket).toBe("bucket-aws-private");
   });
@@ -88,7 +88,7 @@ describe("S3_PROVIDERS: names", () => {
   });
 
   it("trims whitespace around names", () => {
-    expect(loadConfig(multi({ S3_PROVIDERS: " aws , r2 " })).providers.map((p) => p.name)).toEqual(["aws", "r2"]);
+    expect(loadConfig(multi({ S3_PROVIDERS: " aws , linode " })).providers.map((p) => p.name)).toEqual(["aws", "linode"]);
   });
 
   it("accepts exactly 10 providers and rejects 11", () => {
@@ -112,7 +112,7 @@ describe("S3_PROVIDERS: names", () => {
     ["dot", "a.b"],
     ["slash", "a/b"],
     ["unicode", "kéy"],
-    ["empty entry", "aws,,r2"],
+    ["empty entry", "aws,,linode"],
     ["trailing comma", "aws,"],
     ["33 chars", "a".repeat(33)],
   ])("rejects an invalid name (%s)", (_n, list) => {
@@ -122,8 +122,8 @@ describe("S3_PROVIDERS: names", () => {
 
   it("accepts a 32 char name and digits/hyphens", () => {
     const long = "a".repeat(32);
-    const c = loadConfig({ S3_PROVIDERS: `${long},r2-eu-1`, S3_ROOT_PREFIX: ROOT, [`S3_${long.toUpperCase()}_BUCKET`]: "b", [`S3_${long.toUpperCase()}_REGION`]: "x", S3_R2_EU_1_BUCKET: "b2", S3_R2_EU_1_REGION: "y" });
-    expect(c.providers.map((p) => p.name)).toEqual([long, "r2-eu-1"]);
+    const c = loadConfig({ S3_PROVIDERS: `${long},linode-sg-1`, S3_ROOT_PREFIX: ROOT, [`S3_${long.toUpperCase()}_BUCKET`]: "b", [`S3_${long.toUpperCase()}_REGION`]: "x", S3_LINODE_SG_1_BUCKET: "b2", S3_LINODE_SG_1_REGION: "y" });
+    expect(c.providers.map((p) => p.name)).toEqual([long, "linode-sg-1"]);
   });
 
   it("rejects duplicate names", () => {
@@ -135,9 +135,9 @@ describe("S3_PROVIDERS: names", () => {
   });
 
   it("maps hyphens to underscores in the variable prefix", () => {
-    expect(providerEnvPrefix("r2-eu")).toBe("S3_R2_EU_");
-    const c = loadConfig({ S3_PROVIDERS: "r2-eu", S3_ROOT_PREFIX: ROOT, S3_R2_EU_BUCKET: "b", S3_R2_EU_REGION: "r" });
-    expect(c.providers[0]?.name).toBe("r2-eu");
+    expect(providerEnvPrefix("linode-sg")).toBe("S3_LINODE_SG_");
+    const c = loadConfig({ S3_PROVIDERS: "linode-sg", S3_ROOT_PREFIX: ROOT, S3_LINODE_SG_BUCKET: "b", S3_LINODE_SG_REGION: "r" });
+    expect(c.providers[0]?.name).toBe("linode-sg");
   });
 
   it("an empty S3_PROVIDERS counts as unset (single provider mode)", () => {
@@ -189,19 +189,19 @@ describe("per-provider variables", () => {
   it.each(["BUCKET", "REGION"])("requires S3_<NAME>_%s", (suffix) => {
     const err = configError(multi({ [`S3_AWS_${suffix}`]: undefined }));
     expectIssue(err, `S3_AWS_${suffix} is required`);
-    const err2 = configError(multi({ [`S3_R2_${suffix}`]: "" }));
-    expectIssue(err2, `S3_R2_${suffix} is required`);
+    const err2 = configError(multi({ [`S3_LINODE_${suffix}`]: "" }));
+    expectIssue(err2, `S3_LINODE_${suffix} is required`);
   });
 
   it("reports problems of every provider at once", () => {
-    const err = configError(multi({ S3_AWS_BUCKET: undefined, S3_R2_REGION: undefined }));
+    const err = configError(multi({ S3_AWS_BUCKET: undefined, S3_LINODE_REGION: undefined }));
     expectIssue(err, "S3_AWS_BUCKET");
-    expectIssue(err, "S3_R2_REGION");
+    expectIssue(err, "S3_LINODE_REGION");
   });
 
   it("validates endpoint URLs and the boolean without echoing them", () => {
-    const e1 = configError(multi({ S3_R2_ENDPOINT_URL: "ftp://acct.r2.example.com" }));
-    expectIssue(e1, "S3_R2_ENDPOINT_URL");
+    const e1 = configError(multi({ S3_LINODE_ENDPOINT_URL: "ftp://acct.linode.example.com" }));
+    expectIssue(e1, "S3_LINODE_ENDPOINT_URL");
     expectNoValues(e1);
     expectIssue(configError(multi({ S3_AWS_PUBLIC_ENDPOINT_URL: "not a url" })), "S3_AWS_PUBLIC_ENDPOINT_URL");
     expectIssue(configError(multi({ S3_AWS_FORCE_PATH_STYLE: "maybe" })), "S3_AWS_FORCE_PATH_STYLE");
@@ -231,50 +231,50 @@ describe("per-provider credentials", () => {
     const e1 = configError(multi({ S3_AWS_ACCESS_KEY_ID: KEY_A }));
     expectIssue(e1, "must be set together");
     expectNoValues(e1);
-    const e2 = configError(multi({ S3_R2_ACCESS_KEY_ID: undefined }));
+    const e2 = configError(multi({ S3_LINODE_ACCESS_KEY_ID: undefined }));
     expectIssue(e2, "must be set together");
     expectNoValues(e2);
   });
 
   it("rejects explicit credentials together with a profile", () => {
-    const err = configError(multi({ S3_R2_PROFILE: "work" }));
-    expectIssue(err, "S3_R2_PROFILE");
+    const err = configError(multi({ S3_LINODE_PROFILE: "work" }));
+    expectIssue(err, "S3_LINODE_PROFILE");
     expectNoValues(err);
   });
 
   it("a custom endpoint requires credentials or a profile", () => {
-    const err = configError(multi({ S3_R2_ACCESS_KEY_ID: undefined, S3_R2_SECRET_ACCESS_KEY: undefined }));
-    expectIssue(err, "are required when S3_R2_ENDPOINT_URL is set");
+    const err = configError(multi({ S3_LINODE_ACCESS_KEY_ID: undefined, S3_LINODE_SECRET_ACCESS_KEY: undefined }));
+    expectIssue(err, "are required when S3_LINODE_ENDPOINT_URL is set");
     expectNoValues(err);
   });
 
   it("a custom endpoint with a profile is accepted", () => {
-    const c = loadConfig(multi({ S3_R2_ACCESS_KEY_ID: undefined, S3_R2_SECRET_ACCESS_KEY: undefined, S3_R2_PROFILE: "r2" }));
-    expect(c.providers[1]?.profile).toBe("r2");
+    const c = loadConfig(multi({ S3_LINODE_ACCESS_KEY_ID: undefined, S3_LINODE_SECRET_ACCESS_KEY: undefined, S3_LINODE_PROFILE: "linode" }));
+    expect(c.providers[1]?.profile).toBe("linode");
   });
 
   it("global AWS credentials do not satisfy the endpoint requirement", () => {
     const err = configError(
-      multi({ S3_R2_ACCESS_KEY_ID: undefined, S3_R2_SECRET_ACCESS_KEY: undefined, AWS_ACCESS_KEY_ID: KEY_A, AWS_SECRET_ACCESS_KEY: SEC_A }),
+      multi({ S3_LINODE_ACCESS_KEY_ID: undefined, S3_LINODE_SECRET_ACCESS_KEY: undefined, AWS_ACCESS_KEY_ID: KEY_A, AWS_SECRET_ACCESS_KEY: SEC_A }),
     );
-    expectIssue(err, "S3_R2_ENDPOINT_URL");
+    expectIssue(err, "S3_LINODE_ENDPOINT_URL");
     expectNoValues(err);
   });
 
   it("credentials are Secret objects that never serialize", () => {
     const c = loadConfig(multi());
-    const r2 = c.providers[1];
-    expect(r2?.accessKeyId?.reveal()).toBe(KEY_B);
-    expect(r2?.secretAccessKey?.reveal()).toBe(SEC_B);
-    for (const dump of [JSON.stringify(c), inspect(c, { depth: 10 }), String(r2?.secretAccessKey), String(r2?.accessKeyId)]) {
+    const linode = c.providers[1];
+    expect(linode?.accessKeyId?.reveal()).toBe(KEY_B);
+    expect(linode?.secretAccessKey?.reveal()).toBe(SEC_B);
+    for (const dump of [JSON.stringify(c), inspect(c, { depth: 10 }), String(linode?.secretAccessKey), String(linode?.accessKeyId)]) {
       expect(dump).not.toContain(KEY_B);
       expect(dump).not.toContain(SEC_B);
     }
   });
 
   it("an empty credential value is not silently accepted as a credential", () => {
-    const err = configError(multi({ S3_R2_ACCESS_KEY_ID: "", S3_R2_SECRET_ACCESS_KEY: "" }));
-    expectIssue(err, "S3_R2_ENDPOINT_URL");
+    const err = configError(multi({ S3_LINODE_ACCESS_KEY_ID: "", S3_LINODE_SECRET_ACCESS_KEY: "" }));
+    expectIssue(err, "S3_LINODE_ENDPOINT_URL");
   });
 });
 
@@ -282,19 +282,19 @@ describe("secrets in error output", () => {
   it("no combination of errors echoes credentials, buckets, or endpoints", () => {
     const err = configError(
       multi({
-        S3_PROVIDERS: "aws,r2,aws",
+        S3_PROVIDERS: "aws,linode,aws",
         S3_BUCKET: "bucket-aws-private",
-        S3_R2_PROFILE: "x",
+        S3_LINODE_PROFILE: "x",
         S3_AWS_ACCESS_KEY_ID: KEY_A,
         S3_AWS_SECRET_ACCESS_KEY: undefined,
-        S3_R2_ROOT_PREFIX: "bucket-r2-private/",
+        S3_LINODE_ROOT_PREFIX: "bucket-linode-private/",
       }),
     );
     expectNoValues(err);
   });
 
   it("a failing provider block (valid names) never echoes credentials", () => {
-    const err = configError(multi({ S3_AWS_ACCESS_KEY_ID: KEY_A, S3_AWS_PROFILE: "p", S3_AWS_SECRET_ACCESS_KEY: SEC_A, S3_R2_BUCKET: undefined }));
+    const err = configError(multi({ S3_AWS_ACCESS_KEY_ID: KEY_A, S3_AWS_PROFILE: "p", S3_AWS_SECRET_ACCESS_KEY: SEC_A, S3_LINODE_BUCKET: undefined }));
     expectNoValues(err);
   });
 });

@@ -220,7 +220,7 @@ describe("FileAuditStore through startAudit()", () => {
     const { setAuditSink } = await import("../../src/audit.js");
     setAuditSink((l) => sunk.push(l));
     try {
-      const call = startAudit("read_object", { path: "a.txt", provider: "r2" }, () => 1_000);
+      const call = startAudit("read_object", { path: "a.txt", provider: "linode" }, () => 1_000);
       call.details.bytes = 12;
       call.ok();
     } finally {
@@ -229,7 +229,7 @@ describe("FileAuditStore through startAudit()", () => {
     await store.close();
     const raw = readFileSync(join(dir, "audit-2026-11-30.txt"), "utf8");
     expect(raw.trimEnd()).toBe(sunk[0]);
-    expect(JSON.parse(raw)).toMatchObject({ tool: "read_object", provider: "r2", path: "a.txt", result: "ok", bytes: 12 });
+    expect(JSON.parse(raw)).toMatchObject({ tool: "read_object", provider: "linode", path: "a.txt", result: "ok", bytes: 12 });
     expect(raw).not.toContain(BUCKET);
     expect(raw).not.toContain(ROOT);
   });

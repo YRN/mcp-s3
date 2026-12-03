@@ -57,13 +57,9 @@ export MCP_S3_TOKEN_KEY
 # Inside a bridge network, 127.0.0.1 is the container itself.
 to_host() { sed -E 's#(//|@)(127\.0\.0\.1|localhost)([:/]|$)#\1host.docker.internal\3#' <<<"$1"; }
 S3_ENDPOINT_URL="$(to_host "${S3_ENDPOINT_URL:-http://127.0.0.1:19000}")"
-MCP_S3_AUDIT_DATABASE_URL="${MCP_S3_AUDIT_DATABASE_URL:-}"
-if [[ -n "$MCP_S3_AUDIT_DATABASE_URL" ]]; then
-  MCP_S3_AUDIT_DATABASE_URL="$(to_host "$MCP_S3_AUDIT_DATABASE_URL")"
-fi
 AWS_ACCESS_KEY_ID="${AWS_ACCESS_KEY_ID:-mcpuser}"
 AWS_SECRET_ACCESS_KEY="${AWS_SECRET_ACCESS_KEY:-mcpuser-secret-123}"
-export S3_ENDPOINT_URL MCP_S3_AUDIT_DATABASE_URL AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY
+export S3_ENDPOINT_URL AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY
 
 docker network inspect "$NET" >/dev/null 2>&1 || docker network create "$NET" >/dev/null
 
@@ -92,9 +88,16 @@ else
   fi
 fi
 
-# The audit variable is passed only when set: an empty value is not a valid URL.
+# Daily audit files (audit-YYYY-MM-DD.txt). MCP_S3_AUDIT_LOG_DIR is a folder on this machine,
+# relative to the folder the script is run from; default ./audit. Set it to '' to turn the files
+# off. It is mounted into the container, whose user "node" (uid 1000) must be able to write it.
+audit_dir="${MCP_S3_AUDIT_LOG_DIR-./audit}"
 audit_args=()
-if [[ -n "$MCP_S3_AUDIT_DATABASE_URL" ]]; then audit_args=(-e MCP_S3_AUDIT_DATABASE_URL); fi
+if [[ -n "$audit_dir" ]]; then
+  (umask 077 && mkdir -p "$audit_dir")
+  audit_dir="$(cd "$audit_dir" && pwd)"
+  audit_args=(-v "$audit_dir:/var/log/mcp-s3" -e MCP_S3_AUDIT_LOG_DIR=/var/log/mcp-s3)
+fi
 
 # Exactly one of S3_ROOT_PREFIXES (comma-separated allowlist) or S3_ROOT_PREFIX goes to the
 # server. The single-root default ("ws/") only applies when S3_ROOT_PREFIXES is unset.
@@ -136,6 +139,7 @@ for _ in $(seq 30); do
   if curl -fsS -m 2 "http://127.0.0.1:$PORT/healthz" >/dev/null 2>&1; then
     echo "MCP URL : $url/mcp"
     echo "Login   : ${MCP_S3_AUTH_USERNAME:-admin}"
+    if [[ -n "$audit_dir" ]]; then echo "Audit   : $audit_dir/audit-YYYY-MM-DD.txt"; fi
     echo "Stop    : $0 stop"
     exit 0
   fi
