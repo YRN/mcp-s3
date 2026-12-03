@@ -9,7 +9,8 @@ import { z } from "zod";
  * using AES-256-GCM. The additional authenticated data is the version byte followed by
  * SHA-256 of the bucket name, so a token only opens for the bucket that issued it, while the
  * bucket name itself is never part of the token. The plaintext is
- * JSON { t: raw S3 token, p: resolved listing prefix, r: recursive, e: expiry (epoch s) }.
+ * JSON { t: raw S3 token, p: resolved listing prefix, r: recursive, e: expiry (epoch s),
+ * n: provider name }.
  *
  * The raw S3 token never leaves the server in readable form (some S3-compatible providers
  * embed the full key, including the root prefix, in it), and a token is only accepted for
@@ -41,12 +42,16 @@ const Payload = z.strictObject({
   p: z.string(),
   r: z.boolean(),
   e: z.number().int(),
+  /** Provider the token was issued for (absent for tokens sealed without a provider). */
+  n: z.string().optional(),
 });
 
 export interface TokenScope {
   /** Resolved listing prefix (full key under the root). */
   prefix: string;
   recursive: boolean;
+  /** Provider name. A token sealed for one provider is rejected for any other. */
+  provider?: string | undefined;
 }
 
 /**
@@ -106,6 +111,7 @@ export class TokenCodec {
       p: scope.prefix,
       r: scope.recursive,
       e: Math.floor(this.now() / 1000) + TOKEN_TTL_SECONDS,
+      ...(scope.provider === undefined ? {} : { n: scope.provider }),
     };
     const iv = randomBytes(IV_BYTES);
     const cipher = createCipheriv(ALGORITHM, this.key, iv, { authTagLength: TAG_BYTES });
@@ -147,9 +153,9 @@ export class TokenCodec {
     const payload = Payload.safeParse(json);
     if (!payload.success) return undefined;
 
-    const { t, p, r, e } = payload.data;
+    const { t, p, r, e, n } = payload.data;
     if (Math.floor(this.now() / 1000) >= e) return undefined;
-    if (p !== scope.prefix || r !== scope.recursive) return undefined;
+    if (p !== scope.prefix || r !== scope.recursive || n !== scope.provider) return undefined;
     return t;
   }
 }

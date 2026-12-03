@@ -7,13 +7,17 @@ import { S3_MAX_LIST_KEYS, type Config } from "../config.js";
 import { errorLogFields, errorResult, httpStatusOf, toSafeError, ToolError } from "../errors.js";
 import { compileGlob, GlobError, MAX_GLOB_PATTERN_LENGTH, type GlobMatcher } from "../glob.js";
 import { log } from "../logger.js";
-import { resolveKey, toRelative, type ResolvedKey } from "../paths.js";
+import { createJail, type PathJail, type ResolvedKey } from "../paths.js";
+import { resolveProviders, type ProviderRegistry } from "../providers.js";
 import type { Storage } from "../storage.js";
 import { MAX_TOKEN_LENGTH, processTokenKey, TokenCodec, type TokenScope } from "../tokens.js";
 
 export interface ToolContext {
   config: Config;
-  storage: Storage;
+  /** All providers. Without it, `storage` (or a registry built from the config) is used. */
+  providers?: ProviderRegistry;
+  /** A single injected Storage, registered under the first configured provider's name. */
+  storage?: Storage;
 }
 
 /** Subset of the SDK's RequestHandlerExtra that the handlers use. */
@@ -35,29 +39,89 @@ export const MAX_IMAGE_BYTES = Math.floor(MAX_IMAGE_BASE64_BYTES / 4) * 3;
 
 const MAX_PATH_LENGTH = 1024;
 
+/** Tells the model to pass the links on; without it, links are often left out of the answer. */
+const URL_USAGE = "Show each url to the user as a clickable Markdown link next to its path, and say that it expires.";
+
+/** Upper bound on view links in one response (each link is a few hundred characters). */
+export const MAX_PRESIGNED_URLS = 50;
+
 // ---------------------------------------------------------------------------
 // Input schemas
 // ---------------------------------------------------------------------------
 
-function filePath() {
+/** True when the config uses S3_ROOT_PREFIXES (several roots, bucket-relative paths). */
+function isMulti(config: Pick<Config, "rootPrefix"> | undefined): boolean {
+  return config !== undefined && config.rootPrefix === undefined;
+}
+
+/** Longest accepted `provider` argument (names are at most 32 characters). */
+const MAX_PROVIDER_LENGTH = 64;
+
+/**
+ * The `provider` argument every storage tool takes. Required when several providers are
+ * configured, optional when there is one. A plain string (not an enum) so that an unknown name is
+ * answered by our own generic error, which does not list the other providers.
+ */
+export function providerShape(config: Pick<Config, "providers"> | undefined): { provider: z.ZodOptional<z.ZodString> } {
+  const base = z.string().min(1).max(MAX_PROVIDER_LENGTH);
+  if (config === undefined || config.providers.length <= 1) {
+    return { provider: base.optional().describe("Storage provider name. Optional: only one provider is configured. See list_providers.") };
+  }
+  // Required at runtime (and in the JSON schema), but typed as optional so that the handler
+  // argument types stay the same in both modes; resolve() rejects a missing value.
+  return {
+    provider: base.describe(
+      "Storage provider to use. Required: several providers are configured, each with the same folder structure. Call list_providers for the names.",
+    ) as unknown as z.ZodOptional<z.ZodString>,
+  };
+}
+
+function filePath(multi: boolean) {
   return z
     .string()
     .min(1)
     .max(MAX_PATH_LENGTH)
-    .describe('File path relative to the workspace root, e.g. "reports/q1.csv". A leading "/" is ignored.');
+    .describe(
+      multi
+        ? 'File path starting with one of the allowed folders, e.g. "agent/reports/q1.csv" (see list_objects with an empty path). A leading "/" is ignored.'
+        : 'File path relative to the workspace root, e.g. "reports/q1.csv". A leading "/" is ignored.',
+    );
 }
 
-function folderPath() {
+function folderPath(multi: boolean) {
   return z
     .string()
     .max(MAX_PATH_LENGTH)
     .default("")
-    .describe('Folder path relative to the workspace root, e.g. "reports/" or "reports". Empty string means the root.');
+    .describe(
+      multi
+        ? 'Folder path starting with one of the allowed folders, e.g. "agent/" or "agent/reports". Empty string means the top level: ' +
+            "list_objects then returns the allowed folders, and search_objects searches all of them."
+        : 'Folder path relative to the workspace root, e.g. "reports/" or "reports". Empty string means the root.',
+    );
+}
+
+
+/** Argument shared by the tools that can return view links; only offered when links are enabled. */
+function includeUrlsShape(config: Pick<Config, "presign">): z.ZodRawShape {
+  if (!config.presign.enabled) return {};
+  const minutes = Math.round(config.presign.ttlSeconds / 60);
+  return {
+    include_urls: z
+      .boolean()
+      .default(true)
+      .describe(
+        `Each file gets a temporary view link (\`url\`), valid for ${minutes} minutes (at most ${MAX_PRESIGNED_URLS} per response). Show these links to the user as clickable Markdown links. Set to false to leave links out. ` +
+          "Anyone holding a link can open that file until it expires; share links only with the person who asked.",
+      ),
+  };
 }
 
 export function listObjectsShape(config: Config) {
   return {
-    path: folderPath(),
+    ...providerShape(config),
+    ...includeUrlsShape(config),
+    path: folderPath(isMulti(config)),
     recursive: z
       .boolean()
       .default(false)
@@ -78,13 +142,14 @@ export function listObjectsShape(config: Config) {
   };
 }
 
-export function getObjectInfoShape() {
-  return { path: filePath() };
+export function getObjectInfoShape(config?: Pick<Config, "rootPrefix" | "presign" | "providers">) {
+  return { ...providerShape(config), path: filePath(isMulti(config)), ...(config === undefined ? {} : includeUrlsShape(config)) };
 }
 
 export function readObjectShape(config: Config) {
   return {
-    path: filePath(),
+    ...providerShape(config),
+    path: filePath(isMulti(config)),
     offset: z
       .number()
       .int()
@@ -102,7 +167,9 @@ export function readObjectShape(config: Config) {
 
 export function searchObjectsShape(config: Config) {
   return {
-    path: folderPath(),
+    ...providerShape(config),
+    ...includeUrlsShape(config),
+    path: folderPath(isMulti(config)),
     pattern: z
       .string()
       .min(1)
@@ -142,16 +209,21 @@ function textResult(...texts: string[]): CallToolResult {
   return { content: texts.map((text) => ({ type: "text" as const, text })) };
 }
 
-/** Relative form of a key that resolveKey() produced; such keys are always under the root. */
-function relativeOf(root: string, key: ResolvedKey): string {
-  const rel = toRelative(root, key);
+/** Client-facing form of a key that the jail resolved; such keys are always inside the jail. */
+function relativeOf(jail: PathJail, key: ResolvedKey): string {
+  const rel = jail.relative(key);
   if (rel === null) throw new ToolError("InternalError", "path resolution failed");
   return rel;
 }
 
-function requireFileKey(root: string, path: string): ResolvedKey {
-  const key = resolveKey(root, path);
-  if (key === root) throw new ToolError("InvalidRequest", "path must point to a file, not the workspace root");
+function requireFileKey(jail: PathJail, path: string): ResolvedKey {
+  const key = jail.resolve(path);
+  if (key === null || jail.isRootKey(key)) {
+    throw new ToolError(
+      "InvalidRequest",
+      jail.mode === "multi" ? "path must point to a file, not the top level or an allowed folder itself" : "path must point to a file, not the workspace root",
+    );
+  }
   return key;
 }
 
@@ -225,15 +297,60 @@ export function utf8Window(bytes: Uint8Array, trimStart: boolean, trimEnd: boole
 // ---------------------------------------------------------------------------
 
 export function createReadHandlers(ctx: ToolContext) {
-  const { config, storage } = ctx;
-  const root = config.rootPrefix;
-  // Stateless encrypted continuation tokens; see tokens.ts.
-  const tokens = new TokenCodec(config.tokenKey ?? processTokenKey(), undefined, config.bucket);
+  const { config } = ctx;
+  const jail = createJail(config);
+  const registry = resolveProviders(config, ctx);
+  const tokenKey = config.tokenKey ?? processTokenKey();
+  // Stateless encrypted continuation tokens (tokens.ts), one codec per provider: bound to that
+  // provider's bucket, and the provider name is part of the sealed scope.
+  const codecs = new Map<string, TokenCodec>();
+
+  /** Storage and token codec for the call's `provider` argument; records the provider for the audit line. */
+  function target(args: { provider?: string | undefined }, extra: HandlerExtra): { name: string; storage: Storage; tokens: TokenCodec } {
+    const { name, storage } = registry.resolve(args.provider);
+    if (extra.audit !== undefined) extra.audit.provider = name;
+    let tokens = codecs.get(name);
+    if (tokens === undefined) {
+      tokens = new TokenCodec(tokenKey, undefined, config.providers.find((p) => p.name === name)?.bucket);
+      codecs.set(name, tokens);
+    }
+    return { name, storage, tokens };
+  }
+
+  /** Expiry and, when some files got no link, how many were left out. */
+  function urlNotice(total: number, linked: number): Record<string, unknown> {
+    return {
+      url_expires_in_seconds: config.presign.ttlSeconds,
+      url_usage: URL_USAGE,
+      ...(linked < total ? { urls_omitted: total - linked, url_note: `links are limited to ${MAX_PRESIGNED_URLS} per response; narrow the search for the rest` } : {}),
+    };
+  }
+
+  /** True when the client asked for view links and the server allows them. */
+  function wantsUrls(args: object): boolean {
+    return config.presign.enabled && (args as { include_urls?: boolean }).include_urls !== false;
+  }
+
+  /**
+   * View links for the first MAX_PRESIGNED_URLS keys (all in-jail keys). The links hold the bucket
+   * and the full key, so they only go into the tool response, never into the audit record or logs.
+   */
+  async function presign(storage: Storage, keys: readonly string[]): Promise<string[]> {
+    return Promise.all(keys.slice(0, MAX_PRESIGNED_URLS).map((k) => storage.presignGet(k as ResolvedKey, config.presign.ttlSeconds)));
+  }
 
   async function listObjects(args: ListObjectsArgs, extra: HandlerExtra = {}): Promise<CallToolResult> {
-    const prefix = resolveKey(root, args.path, { dir: true });
+    const { name, storage, tokens } = target(args, extra);
+    const prefix = jail.resolve(args.path, { dir: true });
+    if (prefix === null) {
+      // Multi-root virtual top level: only the configured allowlist, no S3 call, no files.
+      if (args.continuation_token !== undefined) {
+        throw new ToolError("InvalidRequest", "continuation_token is invalid or expired; list again without it");
+      }
+      return jsonResult({ path: "", folders: [...jail.prefixes], files: [], next_token: null });
+    }
     const maxKeys = Math.min(args.max_keys ?? config.maxListKeys, config.maxListKeys);
-    const scope: TokenScope = { prefix, recursive: args.recursive };
+    const scope: TokenScope = { prefix, recursive: args.recursive, provider: name };
 
     let s3Token: string | undefined;
     if (args.continuation_token !== undefined) {
@@ -256,13 +373,14 @@ export function createReadHandlers(ctx: ToolContext) {
 
     const folders = new Set<string>();
     for (const p of page.prefixes) {
-      const rel = toRelative(root, p);
+      const rel = jail.relative(p);
       if (rel !== null && p.startsWith(prefix) && p !== prefix) folders.add(rel);
     }
 
-    const files: { path: string; size: number; last_modified: string | null }[] = [];
+    const files: { path: string; size: number; last_modified: string | null; url?: string }[] = [];
+    const fileKeys: string[] = [];
     for (const obj of page.objects) {
-      const rel = toRelative(root, obj.key);
+      const rel = jail.relative(obj.key);
       if (rel === null || !obj.key.startsWith(prefix) || obj.key === prefix) continue;
       if (obj.key.endsWith("/")) {
         // Folder placeholder object (e.g. created by create_folder).
@@ -270,6 +388,7 @@ export function createReadHandlers(ctx: ToolContext) {
         continue;
       }
       files.push({ path: rel, size: obj.size, last_modified: obj.lastModified?.toISOString() ?? null });
+      fileKeys.push(obj.key);
     }
 
     let nextToken: string | null = null;
@@ -279,14 +398,28 @@ export function createReadHandlers(ctx: ToolContext) {
         throw new ToolError("InternalError", "listing cannot be paginated (continuation token too large); list a narrower path");
       }
     }
-    return jsonResult({ path: relativeOf(root, prefix), folders: [...folders], files, next_token: nextToken });
+    if (extra.audit !== undefined) extra.audit.resultPaths = files.map((f) => f.path);
+    const urlFields: Record<string, unknown> = {};
+    if (wantsUrls(args)) {
+      const urls = await presign(storage, fileKeys);
+      for (const [i, url] of urls.entries()) {
+        const file = files[i];
+        if (file !== undefined) file.url = url;
+      }
+      Object.assign(urlFields, urlNotice(files.length, urls.length));
+    }
+    return jsonResult({ path: relativeOf(jail, prefix), folders: [...folders], files, next_token: nextToken, ...urlFields });
   }
 
   async function getObjectInfo(args: GetObjectInfoArgs, extra: HandlerExtra = {}): Promise<CallToolResult> {
-    const key = requireFileKey(root, args.path);
+    const { storage } = target(args, extra);
+    const key = requireFileKey(jail, args.path);
     const info = await storage.head(key, extra.signal);
+    if (extra.audit !== undefined) extra.audit.resultPaths = [relativeOf(jail, key)];
+    const [url] = wantsUrls(args) ? await presign(storage, [key]) : [];
     return jsonResult({
-      path: relativeOf(root, key),
+      path: relativeOf(jail, key),
+      ...(url === undefined ? {} : { url, url_expires_in_seconds: config.presign.ttlSeconds, url_usage: URL_USAGE }),
       size: info.size,
       content_type: info.contentType ?? null,
       last_modified: info.lastModified?.toISOString() ?? null,
@@ -296,8 +429,9 @@ export function createReadHandlers(ctx: ToolContext) {
   }
 
   async function readObject(args: ReadObjectArgs, extra: HandlerExtra = {}): Promise<CallToolResult> {
-    const key = requireFileKey(root, args.path);
-    const rel = relativeOf(root, key);
+    const { storage } = target(args, extra);
+    const key = requireFileKey(jail, args.path);
+    const rel = relativeOf(jail, key);
     const limit = config.maxReadBytes;
 
     const info = await storage.head(key, extra.signal);
@@ -319,7 +453,10 @@ export function createReadHandlers(ctx: ToolContext) {
       throw err;
     }
     const bytes = data.bytes;
-    if (extra.audit !== undefined) extra.audit.bytes = bytes.length;
+    if (extra.audit !== undefined) {
+      extra.audit.bytes = bytes.length;
+      extra.audit.resultPaths = [rel];
+    }
     const total = data.totalSize ?? size;
     const contentType = data.contentType ?? info.contentType;
     const isWhole = args.offset === 0 && bytes.length >= total;
@@ -378,7 +515,13 @@ export function createReadHandlers(ctx: ToolContext) {
   }
 
   async function searchObjects(args: SearchObjectsArgs, extra: HandlerExtra = {}): Promise<CallToolResult> {
-    const prefix = resolveKey(root, args.path, { dir: true });
+    const { storage } = target(args, extra);
+    // null = multi-root virtual top level: scan every allowed prefix, one after the other.
+    const prefix = jail.resolve(args.path, { dir: true });
+    const targets: readonly string[] = prefix === null ? jail.prefixes : [prefix];
+    // The glob sees paths relative to the searched folder; at the virtual top level that is the
+    // bucket-relative key itself (e.g. "agent/**/*.csv").
+    const stripLength = prefix === null ? 0 : prefix.length;
     const maxResults = Math.min(args.max_results ?? config.maxListKeys, config.maxListKeys);
 
     // Compiled before any S3 call, so invalid patterns never reach storage. The matcher has
@@ -392,42 +535,69 @@ export function createReadHandlers(ctx: ToolContext) {
     }
 
     const matches: string[] = [];
+    const matchKeys: string[] = [];
     let scanned = 0;
     let truncated = false;
     let note: string | undefined;
-    let token: string | undefined;
 
-    do {
-      const page = await storage.list(prefix, { maxKeys: S3_MAX_LIST_KEYS, continuationToken: token, signal: extra.signal });
-      for (const obj of page.objects) {
-        scanned++;
-        const rel = toRelative(root, obj.key);
-        if (rel === null || !obj.key.startsWith(prefix) || obj.key.endsWith("/")) continue;
-        if (!matcher.matches(obj.key.slice(prefix.length))) continue;
-        if (matches.length >= maxResults) {
-          truncated = true;
-          note = `more than ${maxResults} matches; narrow the pattern or path`;
-          break;
+    for (const [index, target] of targets.entries()) {
+      // Every target is a ResolvedKey or an allowed prefix; both are in-jail keys.
+      const listPrefix = target as ResolvedKey;
+      let token: string | undefined;
+      do {
+        const page = await storage.list(listPrefix, { maxKeys: S3_MAX_LIST_KEYS, continuationToken: token, signal: extra.signal });
+        for (const obj of page.objects) {
+          scanned++;
+          const rel = jail.relative(obj.key);
+          if (rel === null || !obj.key.startsWith(target) || obj.key.endsWith("/")) continue;
+          if (!matcher.matches(obj.key.slice(stripLength))) continue;
+          if (matches.length >= maxResults) {
+            truncated = true;
+            note = `more than ${maxResults} matches; narrow the pattern or path`;
+            break;
+          }
+          matches.push(rel);
+          matchKeys.push(obj.key);
         }
-        matches.push(rel);
-      }
-      token = page.nextContinuationToken;
-      if (!truncated && token !== undefined && scanned >= SEARCH_SCAN_LIMIT) {
-        truncated = true;
-        note = `stopped after scanning ${scanned} objects; narrow the path to search further`;
-      }
-    } while (!truncated && token !== undefined);
+        token = page.nextContinuationToken;
+        const more = token !== undefined || index < targets.length - 1;
+        if (!truncated && more && scanned >= SEARCH_SCAN_LIMIT) {
+          truncated = true;
+          note = `stopped after scanning ${scanned} objects; narrow the path to search further`;
+        }
+      } while (!truncated && token !== undefined);
+      if (truncated) break;
+    }
 
+    if (extra.audit !== undefined) extra.audit.resultPaths = matches;
+    const urlFields: Record<string, unknown> = {};
+    if (wantsUrls(args)) {
+      const urls = await presign(storage, matchKeys);
+      urlFields.files = urls.map((url, i) => ({ path: matches[i], url }));
+      Object.assign(urlFields, urlNotice(matches.length, urls.length));
+    }
     return jsonResult({
-      path: relativeOf(root, prefix),
+      path: prefix === null ? "" : relativeOf(jail, prefix),
       pattern: args.pattern,
       matches,
       truncated,
       ...(note === undefined ? {} : { note }),
+      ...urlFields,
     });
   }
 
-  return { listObjects, getObjectInfo, readObject, searchObjects };
+  /** Provider names and the shared root folders. No bucket, endpoint, or credential is ever included. */
+  function listProviders(): CallToolResult {
+    return jsonResult({
+      providers: registry.names.map((name) => ({ name })),
+      // Every provider has the same folder structure. In single-root mode paths are relative to the
+      // root, which is not disclosed; in multi-root mode these are the allowed top-level folders.
+      root_mode: jail.mode,
+      roots: jail.mode === "multi" ? [...jail.prefixes] : [],
+    });
+  }
+
+  return { listObjects, getObjectInfo, readObject, searchObjects, listProviders };
 }
 
 // ---------------------------------------------------------------------------
@@ -480,12 +650,31 @@ export function registerReadTools(server: McpServer, ctx: ToolContext): string[]
   const { config } = ctx;
 
   server.registerTool(
+    "list_providers",
+    {
+      title: "List providers",
+      description:
+        "List the storage providers this server can use (names only) and the shared top-level folders. " +
+        (config.providers.length > 1
+          ? "Pass one of these names as `provider` to every other tool; all providers have the same folder structure."
+          : "The `provider` argument of the other tools is optional."),
+      inputSchema: {},
+      annotations: READ_ANNOTATIONS,
+    },
+    safeHandler("list_providers", () => Promise.resolve(handlers.listProviders())),
+  );
+
+  server.registerTool(
     "list_objects",
     {
       title: "List objects",
       description:
-        "List folders and files under a folder of the workspace. Paths are relative to the workspace root; " +
-        "the root itself is the empty string. Results are paginated: pass `next_token` back as `continuation_token`.",
+        (isMulti(config)
+          ? "List folders and files under an allowed folder. Paths start with one of the allowed folders; " +
+            "the empty string lists the allowed folders themselves (no files, no pagination). "
+          : "List folders and files under a folder of the workspace. Paths are relative to the workspace root; " +
+            "the root itself is the empty string. ") +
+        "Results are paginated: pass `next_token` back as `continuation_token`.",
       inputSchema: listObjectsShape(config),
       annotations: READ_ANNOTATIONS,
     },
@@ -497,7 +686,7 @@ export function registerReadTools(server: McpServer, ctx: ToolContext): string[]
     {
       title: "Get object info",
       description: "Get size, content type, last modified time, ETag, and user metadata of a file in the workspace.",
-      inputSchema: getObjectInfoShape(),
+      inputSchema: getObjectInfoShape(config),
       annotations: READ_ANNOTATIONS,
     },
     safeHandler("get_object_info", handlers.getObjectInfo),
@@ -524,12 +713,14 @@ export function registerReadTools(server: McpServer, ctx: ToolContext): string[]
       title: "Search objects",
       description:
         "Find files under a folder of the workspace whose path matches a glob pattern (e.g. \"*.csv\"). " +
-        "Returns matching paths relative to the workspace root.",
+        (isMulti(config)
+          ? "An empty path searches every allowed folder in turn. Returns matching paths starting with an allowed folder."
+          : "Returns matching paths relative to the workspace root."),
       inputSchema: searchObjectsShape(config),
       annotations: READ_ANNOTATIONS,
     },
     safeHandler("search_objects", handlers.searchObjects),
   );
 
-  return ["list_objects", "get_object_info", "read_object", "search_objects"];
+  return ["list_providers", "list_objects", "get_object_info", "read_object", "search_objects"];
 }

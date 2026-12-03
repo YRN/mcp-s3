@@ -9,7 +9,7 @@ import { connectInMemory, type InMemoryHarness } from "../helpers/mcp.js";
 
 const BUCKET = "acme-secret-bucket-7f3a";
 const ROOT = "claude-workspace/";
-const READ_TOOLS = ["get_object_info", "list_objects", "read_object", "search_objects"];
+const READ_TOOLS = ["get_object_info", "list_objects", "list_providers", "read_object", "search_objects"];
 
 let fake: FakeS3;
 let h: InMemoryHarness;
@@ -71,10 +71,11 @@ describe("audit log: one JSON line per tool call", () => {
     const [record] = parsed();
     expect(record).toBeDefined();
     if (record === undefined) return;
-    expect(keysOf(record)).toEqual(["duration_ms", "path", "result", "time", "tool", "type"]);
+    expect(keysOf(record)).toEqual(["duration_ms", "path", "provider", "result", "result_count", "result_paths", "result_truncated", "time", "tool", "type"]);
     expect(record.type).toBe("audit");
     expect(record.tool).toBe("get_object_info");
     expect(record.path).toBe("a.txt");
+    expect(record.provider).toBe("default");
     expect(record.result).toBe("ok");
     expect(typeof record.duration_ms).toBe("number");
     expect(record.duration_ms as number).toBeGreaterThanOrEqual(0);
@@ -91,7 +92,7 @@ describe("audit log: one JSON line per tool call", () => {
     for (const record of records) {
       if (record.tool === "read_object") {
         expect(record.bytes).toBe(Buffer.byteLength("hello from a\n"));
-        expect(keysOf(record)).toEqual(["bytes", "duration_ms", "path", "result", "time", "tool", "type"]);
+        expect(keysOf(record)).toEqual(["bytes", "duration_ms", "path", "provider", "result", "result_count", "result_paths", "result_truncated", "time", "tool", "type"]);
       } else {
         expect(record).not.toHaveProperty("bytes");
       }
@@ -113,7 +114,7 @@ describe("audit log: one JSON line per tool call", () => {
     expect(notFound).not.toHaveProperty("bytes");
     expect(jail).not.toHaveProperty("bytes");
     for (const record of [notFound, jail]) {
-      expect(keysOf(record ?? {})).toEqual(["code", "duration_ms", "path", "result", "time", "tool", "type"]);
+      expect(keysOf(record ?? {})).toEqual(["code", "duration_ms", "path", "provider", "result", "time", "tool", "type"]);
     }
   });
 
@@ -167,11 +168,22 @@ describe("startAudit / auditPaths", () => {
     expect(parsed()[0]).toMatchObject({ time: "2026-01-02T03:04:05.000Z", duration_ms: 250 });
   });
 
-  it("copies only string path/source/destination arguments", () => {
-    expect(auditPaths({ path: "a", source: "b", destination: "c", content: "secret", other: "x" })).toEqual({
+  it("keeps the first 100 returned paths and counts the rest", () => {
+    const lines: string[] = [];
+    setAuditSink((l) => lines.push(l));
+    const call = startAudit("search_objects", {});
+    call.details.resultPaths = Array.from({ length: 250 }, (_, i) => `f${i}.csv`);
+    call.ok();
+    const rec = JSON.parse(lines[0] ?? "{}") as { result_paths: string[]; result_count: number; result_truncated: boolean };
+    expect(rec.result_paths).toHaveLength(100);
+    expect(rec.result_paths[99]).toBe("f99.csv");
+    expect(rec).toMatchObject({ result_count: 250, result_truncated: true });
+  });
+
+  it("copies only string path/pattern arguments", () => {
+    expect(auditPaths({ path: "a", pattern: "*.png", content: "secret", other: "x" })).toEqual({
       path: "a",
-      source: "b",
-      destination: "c",
+      pattern: "*.png",
     });
     expect(auditPaths({ path: 5 })).toEqual({});
     expect(auditPaths(null)).toEqual({});

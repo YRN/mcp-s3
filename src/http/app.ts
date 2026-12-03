@@ -12,7 +12,7 @@ import type { Config } from "../config.js";
 import { errorLogFields } from "../errors.js";
 import { log } from "../logger.js";
 import { buildServer, SERVER_NAME } from "../server.js";
-import type { Storage } from "../storage.js";
+import { resolveProviders, type ProviderDeps } from "../providers.js";
 import { clientAuthPrecheck, createClientAuthLimiter } from "./clientAuth.js";
 import { LOOPBACK_HOSTNAMES, type HttpConfig } from "./config.js";
 import { LOGIN_PATH, LoginController } from "./login.js";
@@ -29,8 +29,8 @@ import { deriveOAuthKeys, S3OAuthProvider, SCOPE_READ, SUPPORTED_SCOPES } from "
  *   POST /token, /register, /revoke               token, dynamic client registration, revocation
  *   GET  /healthz                                 liveness (no details)
  *
- * The MCP endpoint is stateless: each POST gets a fresh McpServer + transport, all sharing one
- * Storage (one S3Client). Nothing session-related is kept in memory, so restarts and multiple
+ * The MCP endpoint is stateless: each POST gets a fresh McpServer + transport, all sharing the same
+ * providers (one S3Client pair per provider). Nothing session-related is kept in memory, so restarts and multiple
  * instances need no sticky sessions.
  */
 
@@ -39,11 +39,9 @@ const FORM_BODY_LIMIT = "16kb";
 /** Same limit the SDK's createMcpExpressApp uses (express.json default). */
 const MCP_BODY_LIMIT = "100kb";
 
-export interface HttpAppOptions {
+export interface HttpAppOptions extends ProviderDeps {
   config: Config;
   http: HttpConfig;
-  /** Shared by every HTTP request. */
-  storage: Storage;
 }
 
 /** Host header names accepted (DNS rebinding protection): the public host plus loopback names. */
@@ -119,8 +117,10 @@ const errorHandler: ErrorRequestHandler = (err: unknown, _req, res, _next) => {
     .json(status >= 500 ? { error: "server_error", error_description: "Internal server error" } : { error: "invalid_request", error_description: "Malformed request" });
 };
 
-export function createHttpApp({ config, http, storage }: HttpAppOptions): Express {
+export function createHttpApp({ config, http, ...deps }: HttpAppOptions): Express {
   if (config.tokenKey === undefined) throw new Error("MCP_S3_TOKEN_KEY is required for the HTTP transport");
+  // Built once: every request shares the same clients.
+  const providers = resolveProviders(config, deps);
   const resourceUrl = new URL(MCP_PATH, http.publicUrl);
   const keys = deriveOAuthKeys(config.tokenKey, http.username, http.password);
   const provider = new S3OAuthProvider({ http, keys, resourceUrl });
@@ -181,7 +181,7 @@ export function createHttpApp({ config, http, storage }: HttpAppOptions): Expres
       res.status(405).json({ jsonrpc: "2.0", error: { code: -32000, message: "Method not allowed." }, id: null });
       return;
     }
-    const { server } = buildServer(config, { storage });
+    const { server } = buildServer(config, { providers });
     const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
     res.on("close", () => {
       transport.close().catch(() => undefined);

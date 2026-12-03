@@ -4,6 +4,7 @@ import { inspect } from "node:util";
 import { describe, expect, it } from "vitest";
 
 import { ConfigError, loadConfig, rootPrefixProblem, type Config } from "../../src/config.js";
+import { MAX_ROOT_PREFIXES } from "../../src/paths.js";
 
 const BUCKET = "acme-secret-bucket-7f3a";
 
@@ -374,5 +375,113 @@ describe("loadConfig: the HTTP transport is always read-only (PLAN.md section 9,
     const key = randomBytes(32).toString("base64");
     const err = configError({ ...HTTP, MCP_S3_TOKEN_KEY: key, MCP_S3_READ_ONLY: "false" });
     expect(err.message).not.toContain(key);
+  });
+});
+
+describe("loadConfig: S3_ROOT_PREFIXES (multi-root)", () => {
+  function multi(list: string | undefined, overrides: Record<string, string | undefined> = {}) {
+    return env({ S3_ROOT_PREFIX: undefined, S3_ROOT_PREFIXES: list, ...overrides });
+  }
+
+  it("loads multi mode: rootPrefix undefined, rootPrefixes set", () => {
+    const config = loadConfig(multi("agent/,teams/data/"));
+    expect(config.rootPrefix).toBeUndefined();
+    expect(config.rootPrefixes).toEqual(["agent/", "teams/data/"]);
+  });
+
+  it("single mode leaves rootPrefixes empty", () => {
+    const config = loadConfig(env());
+    expect(config.rootPrefix).toBe("claude-workspace/");
+    expect(config.rootPrefixes).toEqual([]);
+  });
+
+  it("fails when both variables are set", () => {
+    const err = configError(env({ S3_ROOT_PREFIXES: "agent/" }));
+    expectIssueFor(err, "S3_ROOT_PREFIX");
+    expectIssueFor(err, "S3_ROOT_PREFIXES");
+  });
+
+  it("fails when neither variable is set", () => {
+    expectIssueFor(configError(multi(undefined)), "S3_ROOT_PREFIX");
+  });
+
+  it("fails when S3_ROOT_PREFIXES is empty", () => {
+    expectIssueFor(configError(multi("")), "S3_ROOT_PREFIXES");
+  });
+
+  it.each([",", " , ", "agent/,", ",agent/", "agent/,,teams/"])("fails on empty entry in %j", (list) => {
+    expectIssueFor(configError(multi(list)), "S3_ROOT_PREFIXES");
+  });
+
+  it("trims whitespace around entries", () => {
+    expect(loadConfig(multi("  agent/ ,\tteams/  ")).rootPrefixes).toEqual(["agent/", "teams/"]);
+  });
+
+  it("deduplicates entries", () => {
+    expect(loadConfig(multi("agent/,agent/, agent/")).rootPrefixes).toEqual(["agent/"]);
+  });
+
+  it("collapses nested prefixes into the parent", () => {
+    expect(loadConfig(multi("agent/sub/,agent/,agent/sub/deep/,other/")).rootPrefixes).toEqual(["agent/", "other/"]);
+  });
+
+  it("does not collapse sibling prefixes that share a string prefix", () => {
+    expect(loadConfig(multi("agent/,agent-backup/")).rootPrefixes).toEqual(["agent-backup/", "agent/"]);
+  });
+
+  it("result is deterministic regardless of input order", () => {
+    expect(loadConfig(multi("b/,a/,c/")).rootPrefixes).toEqual(loadConfig(multi("c/,b/,a/")).rootPrefixes);
+  });
+
+  it.each([
+    ["agent", "no trailing slash"],
+    ["../x/", "dotdot"],
+    ["a/../b/", "dotdot inside"],
+    ["./a/", "dot segment"],
+    ["/a/", "leading slash"],
+    ["a//b/", "empty segment"],
+    ["a\\b/", "backslash"],
+    ["a\x00b/", "control char"],
+    ["/", "slash only"],
+  ])("rejects invalid entry %j (%s)", (entry) => {
+    expectIssueFor(configError(multi(`ok/,${entry}`)), "S3_ROOT_PREFIXES");
+  });
+
+  it("accepts exactly MAX_ROOT_PREFIXES (200) distinct entries", () => {
+    expect(MAX_ROOT_PREFIXES).toBe(200);
+    const list = Array.from({ length: 200 }, (_, i) => `p${String(i)}/`).join(",");
+    expect(loadConfig(multi(list)).rootPrefixes).toHaveLength(200);
+  });
+
+  it("rejects 201 distinct entries", () => {
+    const list = Array.from({ length: 201 }, (_, i) => `p${String(i)}/`).join(",");
+    expectIssueFor(configError(multi(list)), "S3_ROOT_PREFIXES");
+  });
+
+  it("duplicates do not count towards the 200 limit", () => {
+    const list = [...Array.from({ length: 200 }, (_, i) => `p${String(i)}/`), "p0/", "p1/"].join(",");
+    expect(loadConfig(multi(list)).rootPrefixes).toHaveLength(200);
+  });
+
+  it("error messages do not leak prefix values or the bucket", () => {
+    const secrets = ["secretteam/nodash", "hush-hush/../x/", "tenant-777\\x/"];
+    for (const entry of secrets) {
+      const err = configError(multi(`${entry},valid-leak-check/`));
+      expect(err.message).not.toContain(entry);
+      expect(err.message).not.toContain("valid-leak-check");
+      expect(err.message).not.toContain(BUCKET);
+      expect(JSON.stringify(err.issues)).not.toContain(entry);
+    }
+    const tooMany = configError(multi(Array.from({ length: 201 }, (_, i) => `leaky${String(i)}/`).join(",")));
+    expect(tooMany.message).not.toContain("leaky");
+    const both = configError(env({ S3_ROOT_PREFIXES: "bothleak/" }));
+    expect(both.message).not.toContain("bothleak");
+    expect(both.message).not.toContain("claude-workspace");
+  });
+
+  it("keeps defaults: read-only true, delete false", () => {
+    const config = loadConfig(multi("agent/"));
+    expect(config.readOnly).toBe(true);
+    expect(config.allowDelete).toBe(false);
   });
 });

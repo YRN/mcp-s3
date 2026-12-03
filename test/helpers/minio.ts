@@ -24,6 +24,11 @@ export const MINIO_ROOT_USER = process.env.MINIO_ROOT_USER ?? "mcp-s3-admin";
 export const MINIO_ROOT_PASSWORD = process.env.MINIO_ROOT_PASSWORD ?? "mcp-s3-admin-secret";
 export const MINIO_REGION = "us-east-1";
 
+/** Second, independent MinIO (docker-compose service minio2) for multi-provider tests. */
+export const MINIO2_ENDPOINT = process.env.MINIO2_ENDPOINT ?? `http://127.0.0.1:${process.env.MINIO2_PORT ?? "19001"}`;
+export const MINIO2_ROOT_USER = process.env.MINIO2_ROOT_USER ?? "mcp-s3-admin-two";
+export const MINIO2_ROOT_PASSWORD = process.env.MINIO2_ROOT_PASSWORD ?? "mcp-s3-admin-secret-two";
+
 export const PROJECT_DIR = fileURLToPath(new URL("../..", import.meta.url));
 
 export interface Credentials {
@@ -41,6 +46,35 @@ export function minioClient(credentials: Credentials = ADMIN_CREDENTIALS): S3Cli
     credentials,
     maxAttempts: 1,
   });
+}
+
+export const ADMIN2_CREDENTIALS: Credentials = { accessKeyId: MINIO2_ROOT_USER, secretAccessKey: MINIO2_ROOT_PASSWORD };
+
+export function minio2Client(credentials: Credentials = ADMIN2_CREDENTIALS): S3Client {
+  return new S3Client({
+    region: MINIO_REGION,
+    endpoint: MINIO2_ENDPOINT,
+    forcePathStyle: true,
+    credentials,
+    maxAttempts: 1,
+  });
+}
+
+/** Same probe as assertMinioReady(), for the second MinIO instance. */
+export async function assertMinio2Ready(): Promise<void> {
+  let status: number | string;
+  try {
+    const res = await fetch(`${MINIO2_ENDPOINT}/minio/health/ready`, { signal: AbortSignal.timeout(5000) });
+    status = res.status;
+  } catch (err) {
+    status = err instanceof Error ? err.message : String(err);
+  }
+  if (status !== 200) {
+    throw new Error(
+      `Second MinIO is not ready at ${MINIO2_ENDPOINT} (${String(status)}). ` +
+        'Start it with "docker compose up -d --wait" (service minio2).',
+    );
+  }
 }
 
 /**

@@ -1,16 +1,16 @@
 # mcp-s3
 
-MCP (Model Context Protocol) server yang memberi Claude akses **baca saja** ke **satu root prefix** di satu bucket AWS S3, misalnya `s3://my-bucket/claude-workspace/`. Claude hanya melihat path relatif terhadap root itu dan tidak bisa membaca, menulis, atau melihat key di luar root, walau diminta oleh pengguna atau oleh isi file.
+MCP (Model Context Protocol) server yang memberi Claude akses **baca saja** ke **satu root prefix** (atau, opsional, **daftar root prefix** yang diizinkan) di satu bucket AWS S3 (atau, opsional, beberapa provider dengan struktur folder sama; lihat [Beberapa provider](#beberapa-provider-multi-provider)), misalnya `s3://my-bucket/claude-workspace/`. Claude hanya melihat path relatif terhadap root itu (mode multi-root: path bucket-relatif di dalam allowlist) dan tidak bisa membaca, menulis, atau melihat key di luar root, walau diminta oleh pengguna atau oleh isi file.
 
 Status versi ini (0.1.0):
 
 - Provider: AWS S3. Storage S3-compatible (MinIO dan sejenisnya) bisa dipakai lewat `S3_ENDPOINT_URL`; MinIO dipakai untuk test lokal.
-- Read-only. Hanya ada empat tool: `list_objects`, `get_object_info`, `read_object`, `search_objects`. Tool write dan delete ditunda dan belum ada di kode.
+- Read-only. Hanya ada lima tool: `list_providers`, `list_objects`, `get_object_info`, `read_object`, `search_objects`. Tool write dan delete ditunda dan belum ada di kode.
 - Transport:
   - stdio: Claude Code dan Claude Desktop di komputer yang sama.
   - Streamable HTTP dengan OAuth (remote, selalu read-only): Claude Code di komputer lain, MCP Inspector, dan custom connector claude.ai. Lihat [Mode HTTP (remote)](#mode-http-remote).
 - Mode HTTP sudah dites dengan smoke test di `http://localhost` (alur OAuth lengkap dengan MinIO). Tes manual dengan Claude Code dan MCP Inspector, serta deploy nyata dan pendaftaran connector claude.ai, belum dilakukan (menunggu domain HTTPS).
-- Audit log: satu baris JSON per pemanggilan tool di stderr. Lihat [Audit log](#audit-log).
+- Audit log: satu baris JSON per pemanggilan tool di stderr, opsional juga ke file harian. Lihat [Audit log](#audit-log).
 
 Rencana lengkap dan keputusan desain ada di [`PLAN.md`](PLAN.md).
 
@@ -21,6 +21,7 @@ Rencana lengkap dan keputusan desain ada di [`PLAN.md`](PLAN.md).
 - [Setup IAM dan profile `mcp-s3`](#setup-iam-dan-profile-mcp-s3)
 - [Instalasi dan build](#instalasi-dan-build)
 - [Konfigurasi](#konfigurasi)
+- [Beberapa provider (multi-provider)](#beberapa-provider-multi-provider)
 - [Connect ke Claude Code](#connect-ke-claude-code)
 - [Connect ke Claude Desktop](#connect-ke-claude-desktop)
 - [Testing dengan MCP Inspector](#testing-dengan-mcp-inspector)
@@ -50,9 +51,10 @@ S3 tidak punya folder sungguhan; key hanyalah string datar. Karena itu pembatasa
 - Semua path dari Claude relatif terhadap root. String kosong `""` berarti root itu sendiri, dan `/` di awal path diabaikan.
 - Path ditolak jika berisi segmen `.` atau `..`, backslash `\`, karakter kontrol (termasuk NUL), segmen kosong di tengah (`a//b`), atau menghasilkan key lebih dari 1024 byte UTF-8.
 - Input tidak pernah di-URL-decode: `%2e%2e/x` diperlakukan sebagai teks literal, bukan `../x`.
-- Semua key di respons dikembalikan relatif (root prefix dibuang). Key hasil list yang tidak diawali root prefix dibuang.
+- Semua key di respons dikembalikan relatif (root prefix dibuang). Key hasil list yang tidak diawali root prefix dibuang. Di mode multi-root key dikembalikan apa adanya (bucket-relatif) dan key di luar allowlist dibuang.
 - Pesan error dipetakan ke kode generik (`NotFound`, `AccessDenied`, `PathOutsideRoot`, ...) tanpa nama bucket, root prefix, credential, atau stack trace.
 - `S3_ROOT_PREFIX` divalidasi saat start: wajib diisi (tidak ada mode "seluruh bucket") dan wajib diakhiri `/`, supaya prefix `data` tidak ikut cocok dengan `data-backup/...`. Konfigurasi yang tidak valid membuat proses berhenti dengan pesan di stderr.
+- Mode multi-root: lihat [Beberapa root prefix](#beberapa-root-prefix-multi-root).
 - `next_token` dari `list_objects` adalah token terenkripsi (AES-256-GCM) yang terikat ke path dan mode `recursive` yang sama dan berlaku satu jam. Token mentah dari S3 tidak pernah dikirim ke Claude.
 - Pola glob `search_objects` dicocokkan dengan matcher buatan sendiri yang waktunya terbatas (tanpa regex backtracking), jadi pola aneh tidak bisa membekukan server.
 - Log dan audit log hanya ditulis ke stderr. stdout dipakai protokol MCP stdio.
@@ -60,7 +62,7 @@ S3 tidak punya folder sungguhan; key hanyalah string datar. Karena itu pembatasa
 
 ### Lapis 2: IAM policy least-privilege
 
-Credential yang dipakai server hanya boleh `s3:ListBucket` dengan `s3:prefix` di bawah root, dan `s3:GetObject` untuk key di bawah root. Contoh siap pakai ada di [`iam-policy.example.json`](iam-policy.example.json). Policy ini tidak memberi izin write atau delete sama sekali. `HeadObject` (dipakai `get_object_info` dan `read_object`) tercakup oleh `s3:GetObject`.
+Credential yang dipakai server hanya boleh `s3:ListBucket` dengan `s3:prefix` di bawah root, dan `s3:GetObject` untuk key di bawah root. Contoh siap pakai ada di [`iam-policy.example.json`](iam-policy.example.json) (dua prefix; hapus satu untuk mode satu root, tambah entri untuk lebih banyak). Policy ini tidak memberi izin write atau delete sama sekali. `HeadObject` (dipakai `get_object_info` dan `read_object`) tercakup oleh `s3:GetObject`.
 
 Jika kode lapis 1 punya bug, lapis 2 tetap membuat S3 menjawab `AccessDenied` untuk key di luar root.
 
@@ -81,7 +83,7 @@ Versi ini tidak punya tool yang mengubah data. `MCP_S3_READ_ONLY` default `true`
 
 Buat IAM user khusus untuk server ini. Jangan memakai credential admin atau credential yang juga dipakai untuk hal lain.
 
-1. Salin policy contoh lalu ganti `my-bucket` dan `claude-workspace/` dengan bucket dan root prefix milikmu (ada di tiga tempat: ARN bucket, dua nilai `s3:prefix`, dan ARN object). Root prefix di policy harus sama persis dengan `S3_ROOT_PREFIX`, termasuk `/` di akhir.
+1. Salin policy contoh lalu ganti `my-bucket` dan `claude-workspace/` dengan bucket dan root prefix milikmu (ada di tiga tempat: ARN bucket, dua nilai `s3:prefix` per prefix, dan ARN object per prefix). Root prefix di policy harus sama persis dengan `S3_ROOT_PREFIX` atau entri `S3_ROOT_PREFIXES`, termasuk `/` di akhir.
 
    ```bash
    cp iam-policy.example.json iam-policy.json
@@ -151,7 +153,7 @@ Di container, berikan access key lewat env (`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACC
 cd /path/to/mcp-s3
 nvm use            # opsional, membaca .nvmrc (Node 24)
 npm install
-npm run build      # prisma generate (src/generated/prisma) lalu tsc, menghasilkan dist/
+npm run build      # tsc, menghasilkan dist/
 ```
 
 Entrypoint hasil build adalah `dist/index.js`. Jalankan ulang `npm run build` setiap kali kode berubah, karena Claude menjalankan file di `dist/`.
@@ -171,9 +173,11 @@ node --env-file=.env dist/index.js
 
 | Variable | Wajib | Default | Keterangan |
 | --- | --- | --- | --- |
-| `S3_BUCKET` | ya | - | Nama bucket |
-| `S3_ROOT_PREFIX` | ya | - | Root prefix, wajib diakhiri `/` (lihat aturan di bawah) |
-| `AWS_REGION` | ya | - | Region bucket |
+| `S3_BUCKET` | ya, kecuali `S3_PROVIDERS` diisi | - | Nama bucket (provider `default`). Tidak boleh diisi bersama `S3_PROVIDERS` |
+| `S3_PROVIDERS` | tidak | - | Daftar nama provider dipisah koma (1-10, `[a-z0-9-]{1,32}`, unik). Lihat [Beberapa provider](#beberapa-provider-multi-provider) |
+| `S3_ROOT_PREFIX` | ya, kecuali `S3_ROOT_PREFIXES` diisi | - | Root prefix, wajib diakhiri `/` (lihat aturan di bawah) |
+| `S3_ROOT_PREFIXES` | ya, kecuali `S3_ROOT_PREFIX` diisi | - | Daftar root prefix dipisah koma (mode multi-root), maksimal 200 entri unik. Tidak boleh diisi bersama `S3_ROOT_PREFIX`. Lihat [Beberapa root prefix](#beberapa-root-prefix-multi-root) |
+| `AWS_REGION` | ya, kecuali `S3_PROVIDERS` diisi | - | Region bucket |
 | `AWS_PROFILE` | tidak | - | Profile di `~/.aws/credentials` (disarankan) |
 | `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` | tidak | - | Alternatif dari profile; `AWS_SESSION_TOKEN` untuk credential sementara. Dibaca AWS SDK, bukan kode server |
 | `S3_ENDPOINT_URL` | tidak | - | URL `http(s)` untuk storage S3-compatible (MinIO, R2, ...) |
@@ -182,10 +186,14 @@ node --env-file=.env dist/index.js
 | `MCP_S3_ALLOW_DELETE` | tidak | `false` | Belum ada tool delete; tidak berefek selama read-only. Di mode HTTP `true` membuat server gagal start |
 | `MCP_S3_MAX_READ_BYTES` | tidak | `1048576` (1 MiB) | Batas byte per panggilan `read_object` |
 | `MCP_S3_MAX_WRITE_BYTES` | tidak | `5242880` (5 MiB) | Batas byte per tulis. Divalidasi, tetapi belum dipakai di versi read-only |
+| `MCP_S3_PRESIGN_URLS` | tidak | `false` | Jika `true`, `list_objects`, `search_objects`, dan `get_object_info` menambahkan link lihat sementara ke tiap file secara otomatis (`include_urls` default `true`, kirim `false` untuk menolak; maks. 50 per respons). Link memuat nama bucket dan key penuh |
+| `MCP_S3_PRESIGN_TTL_SECONDS` | tidak | `900` | Umur link lihat (15 menit); maksimum `3600` |
+| `S3_PUBLIC_ENDPOINT_URL` | tidak | `S3_ENDPOINT_URL` | Host S3 yang bisa dijangkau browser, dipakai hanya untuk menandatangani link. Wajib berbeda jika `S3_ENDPOINT_URL` hanya terjangkau dari server (mis. `host.docker.internal`) |
 | `MCP_S3_MAX_LIST_KEYS` | tidak | `200` | Batas entri per halaman `list_objects` dan hasil `search_objects`; maksimum `1000` |
 | `MCP_S3_TRANSPORT` | tidak | `stdio` | `stdio` atau `http` (Streamable HTTP + OAuth, lihat [Mode HTTP (remote)](#mode-http-remote)) |
 | `MCP_S3_LOG_LEVEL` | tidak | `INFO` | `DEBUG`, `INFO`, `WARN`, atau `ERROR` (tidak case-sensitive). Log selalu ke stderr. Tidak mempengaruhi [audit log](#audit-log) |
-| `MCP_S3_AUDIT_DATABASE_URL` | tidak | - | **Secret.** URL `postgresql://`. Jika diisi, [audit log](#audit-log) juga disimpan ke PostgreSQL |
+| `MCP_S3_AUDIT_LOG_DIR` | tidak | - | Folder file [audit log](#audit-log) harian (`audit-YYYY-MM-DD.txt`, UTC). Kosong: audit hanya ke stderr. Folder dibuat otomatis (mode 0700), file mode 0600 |
+| `MCP_S3_AUDIT_RETENTION_DAYS` | tidak | `30` | 1-3650. Hanya dokumentasi: umur maksimum file untuk argumen `DAYS` di `deploy/prune-audit-logs.sh` (cron). Server tidak memakainya |
 | `MCP_S3_TOKEN_KEY` | wajib jika `http` | kunci acak per proses (stdio) | **Secret.** Kunci AES-256-GCM 32 byte dalam base64. Mengenkripsi `next_token`; di mode HTTP juga sumber kunci OAuth (lewat HKDF). Buat sekali dengan `openssl rand -base64 32` lalu simpan |
 
 Variabel khusus mode HTTP (`MCP_S3_TRANSPORT=http`). Tidak dibaca di mode stdio.
@@ -222,12 +230,53 @@ Buat `MCP_S3_TOKEN_KEY` sekali lalu simpan di secret manager atau file env yang 
 
 Aturan `S3_ROOT_PREFIX`: tidak boleh kosong, wajib diakhiri `/`, tidak boleh diawali `/`, tidak boleh berisi `//`, segmen `.` atau `..`, backslash, atau karakter kontrol, dan harus lebih pendek dari 1024 byte. Contoh valid: `claude-workspace/`, `teams/data/claude/`.
 
+### Beberapa root prefix (multi-root)
+
+Untuk bucket yang punya banyak folder level atas dan hanya sebagian yang boleh diakses, isi `S3_ROOT_PREFIXES` (bukan `S3_ROOT_PREFIX`; mengisi keduanya atau tidak satu pun membuat server gagal start):
+
+```bash
+S3_ROOT_PREFIXES=agent/,docs/,teams/data/
+```
+
+- Tiap entri mengikuti aturan `S3_ROOT_PREFIX`. Spasi di tepi entri dibuang, duplikat dibuang, maksimal 200 entri unik. Prefix yang bersarang di prefix lain di-collapse (`agent/` dan `agent/sub/` menjadi `agent/`). Pesan error konfigurasi tidak memuat nilai prefix.
+- Path dari Claude adalah key relatif terhadap bucket dan harus diawali salah satu prefix, mis. `agent/reports/q1.csv`. Selain itu hasilnya `PathOutsideRoot`. `agent` untuk operasi folder dibaca `agent/`; `agent-backup/x` tidak cocok dengan `agent/`; `teams/` tidak cocok dengan `teams/data/`.
+- `list_objects` dengan path `""` mengembalikan prefix yang diizinkan sebagai `folders` (tanpa panggilan S3, tanpa `files`, tanpa pagination). `get_object_info` dan `read_object` pada `""` atau pada prefix itu sendiri ditolak.
+- `search_objects` dengan path `""` memindai semua prefix berurutan (urut abjad). Batas `max_results` dan batas scan 10.000 objek berlaku untuk seluruh pencarian; jika tercapai, hasil ditandai `truncated` dengan `note`. Glob dicocokkan dengan key relatif bucket (`agent/**/*.csv`). `search_objects` tidak punya continuation token.
+- `next_token` `list_objects` tetap terikat ke path dan `recursive`, jadi tidak bisa dipakai untuk path lain.
+- Policy IAM harus berisi tiap prefix (lihat [`iam-policy.example.json`](iam-policy.example.json)).
+
 Konfigurasi yang tidak valid membuat proses keluar dengan kode 1 dan pesan di stderr, misalnya:
 
 ```text
 [mcp-s3] Invalid configuration:
   - S3_ROOT_PREFIX must end with '/' (e.g. claude-workspace/)
 ```
+
+## Beberapa provider (multi-provider)
+
+Satu server bisa melayani sampai 10 provider (misalnya AWS S3 dan Cloudflare R2 atau MinIO). Tiap provider punya bucket, endpoint, dan credential **sendiri**, tetapi **struktur folder sama**: `S3_ROOT_PREFIX` atau `S3_ROOT_PREFIXES` berlaku global untuk semua provider, jadi path relatif yang sama menunjuk file di tiap provider. Server tidak menyinkronkan atau membandingkan isi antar provider.
+
+```bash
+S3_PROVIDERS=aws,r2
+S3_ROOT_PREFIX=claude-workspace/
+S3_AWS_BUCKET=my-bucket
+S3_AWS_REGION=ap-southeast-1
+S3_AWS_PROFILE=mcp-s3
+S3_R2_BUCKET=my-r2-bucket
+S3_R2_REGION=auto
+S3_R2_ENDPOINT_URL=https://<account>.r2.cloudflarestorage.com
+S3_R2_ACCESS_KEY_ID=...
+S3_R2_SECRET_ACCESS_KEY=...
+```
+
+- Nama provider: `[a-z0-9-]{1,32}`, unik; `public` dicadangkan. Variabel per provider memakai prefix `S3_<NAMA>_` (uppercase, `-` menjadi `_`): `BUCKET` (wajib), `REGION` (wajib), `ENDPOINT_URL`, `FORCE_PATH_STYLE`, `PUBLIC_ENDPOINT_URL`, `ACCESS_KEY_ID`, `SECRET_ACCESS_KEY` (rahasia, tidak pernah di-log), `PROFILE`.
+- `S3_<NAMA>_ROOT_PREFIX(ES)` ditolak saat start. `S3_PROVIDERS` bersama `S3_BUCKET`, `S3_ENDPOINT_URL`, `S3_FORCE_PATH_STYLE`, atau `S3_PUBLIC_ENDPOINT_URL` juga membuat server gagal start.
+- Credential tiap provider dipakai hanya oleh client provider itu. Key pair eksplisit, atau `_PROFILE`, menggantikan `AWS_*` global. Provider dengan `_ENDPOINT_URL` **wajib** punya key pair atau profile sendiri, supaya credential AWS global tidak terkirim ke endpoint lain. Provider AWS tanpa endpoint boleh memakai credential chain SDK.
+- Tanpa `S3_PROVIDERS`, variabel lama (`S3_BUCKET`, `AWS_REGION`, ...) membentuk satu provider bernama `default`; tidak ada yang berubah.
+- Setiap tool (kecuali `list_providers`) menerima `provider`: wajib jika lebih dari satu provider, opsional jika satu. Nama yang tidak dikenal ditolak (`InvalidRequest`) tanpa menyebut provider lain. `list_providers` mengembalikan nama provider dan, di mode multi-root, folder level atas bersama; tidak pernah bucket, endpoint, atau credential.
+- `next_token` berlaku hanya untuk provider yang menerbitkannya. `search_objects` selalu per provider. Audit log memuat field `provider`.
+- Buat IAM user/role (atau token) read-only **terpisah** per provider. Policy tiap provider memakai bucket-nya sendiri dengan root prefix yang sama; pola di [`iam-policy.example.json`](iam-policy.example.json) berlaku per provider (ganti `my-bucket`).
+- Mode HTTP tetap read-only untuk semua provider.
 
 ## Connect ke Claude Code
 
@@ -580,7 +629,7 @@ Mencabut akses:
 
 ## Audit log
 
-Setiap pemanggilan tool menghasilkan tepat satu baris JSON di stderr, di mode stdio maupun HTTP. Baris yang sama bisa [disimpan juga ke PostgreSQL](#menyimpan-ke-postgresql). Audit log selalu aktif dan tidak dipengaruhi `MCP_S3_LOG_LEVEL`. Di Docker, baris ini muncul di `docker logs`.
+Setiap pemanggilan tool menghasilkan tepat satu baris JSON di stderr, di mode stdio maupun HTTP. Baris yang sama bisa [ditambahkan juga ke file harian](#file-harian). Audit log selalu aktif dan tidak dipengaruhi `MCP_S3_LOG_LEVEL`. Di Docker, baris ini muncul di `docker logs`.
 
 ```json
 {"type":"audit","time":"2026-11-26T10:00:00.000Z","tool":"read_object","path":"reports/q1.csv","result":"ok","bytes":2048,"duration_ms":12}
@@ -591,7 +640,11 @@ Setiap pemanggilan tool menghasilkan tepat satu baris JSON di stderr, di mode st
 | --- | --- |
 | `time` | Waktu mulai pemanggilan (ISO 8601, UTC) |
 | `tool` | Nama tool |
-| `path` (juga `source`, `destination` untuk tool dua path nanti) | Path relatif persis seperti dikirim client, termasuk path yang ditolak |
+| `provider` | Nama provider yang dipakai (dari argumen `provider`, atau `default`). Nama yang tidak dikenal dicatat apa adanya |
+| `path` | Path relatif persis seperti dikirim client, termasuk path yang ditolak |
+| `result_paths` | Path relatif yang dikembalikan tool, maksimal 100 per panggilan. |
+| `result_count` | Jumlah path yang dikembalikan seluruhnya |
+| `result_truncated` | `true` jika `result_paths` lebih sedikit dari `result_count` |
 | `result` | `ok` atau `error` |
 | `code` | Kode error generik (`NotFound`, `PathOutsideRoot`, ...) jika `error` |
 | `bytes` | Byte yang dibaca dari storage (hanya `read_object`) |
@@ -601,76 +654,47 @@ Audit log tidak pernah berisi nama bucket, root prefix, key S3 lengkap, isi file
 
 Di mode HTTP, login yang gagal, berhasil, dan terkena rate limit dicatat terpisah sebagai log biasa (`login failed`, `login succeeded`, `login rate limited`) dengan IP client. Client secret yang salah dan request yang terkena rate limit client secret juga dicatat (`client authentication failed`, `client authentication rate limited`) dengan IP client, tanpa client ID atau secret.
 
-### Menyimpan ke PostgreSQL
+### File harian
 
-Isi `MCP_S3_AUDIT_DATABASE_URL`, misalnya `postgresql://mcp_s3:<password>@127.0.0.1:5432/mcp_s3`. Untuk database lewat jaringan, tambahkan `?sslmode=verify-full`. Audit log tetap ditulis ke stderr.
+Isi `MCP_S3_AUDIT_LOG_DIR` (misalnya `/var/log/mcp-s3`). Baris yang sama dengan stderr ditambahkan (append) ke `<folder>/audit-YYYY-MM-DD.txt`, satu baris JSON per pemanggilan, tanggal UTC. Saat tanggal UTC berganti, file baru dibuka otomatis. Folder dibuat dengan mode 0700 dan file dengan mode 0600. Isi file mengikuti aturan yang sama dengan stderr (tanpa nama bucket, root prefix, key lengkap, isi file, atau credential).
 
-Tabel `mcp_s3_audit_log` (kolom `id`, `time`, `tool`, `path`, `source`, `destination`, `result`, `code`, `bytes`, `duration_ms`) dan index pada `time` dibuat oleh migrasi Prisma (`prisma/migrations`), **bukan** oleh server. Server hanya mengecek koneksi saat start (`SELECT 1`) dan mencatat `WARN` jika tabel belum ada atau database tidak terjangkau. User database untuk server cukup punya izin `INSERT` (dan `SELECT 1`); migrasi butuh user yang boleh membuat tabel.
+Penulisan bersifat best effort:
 
-#### Migrasi
+- Tool tidak menunggu disk dan tidak pernah gagal karena file audit. Jika file tidak bisa ditulis, server mencatat satu `WARN` di stderr (tanpa path penuh) dan tidak mengulanginya. stderr selalu tetap ditulis.
+- Saat shutdown, server menunggu buffer tertulis paling lama 3 detik.
+- Server tidak menghapus file lama. Jalankan [`deploy/prune-audit-logs.sh`](deploy/prune-audit-logs.sh) lewat cron: `prune-audit-logs.sh DIR DAYS` menghapus `audit-????-??-??.txt` yang lebih tua dari `DAYS` hari (1-3650) langsung di `DIR` (tidak rekursif), menolak `DIR` kosong atau `/`, dan mencetak jumlah file yang dihapus. Contoh baris cron ada di [`deploy/crontab.example`](deploy/crontab.example).
+- Di Docker, `deploy/compose.yml` memasang folder host `${MCP_S3_AUDIT_HOST_DIR:-./audit}` ke `/var/log/mcp-s3`; set `MCP_S3_AUDIT_LOG_DIR=/var/log/mcp-s3`. Pastikan folder itu bisa ditulis user `node` (uid 1000), dan jalankan script prune dari host.
 
-Migrasi tidak pernah jalan otomatis saat server start. Jalankan sekali sebelum memakai `MCP_S3_AUDIT_DATABASE_URL`, dan lagi setelah upgrade yang menambah folder di `prisma/migrations`:
+Contoh mencari akses yang gagal di satu hari:
 
-- **Lokal:** `MCP_S3_AUDIT_DATABASE_URL=postgresql://... npm run db:migrate` (sama dengan `npx prisma migrate deploy`; Prisma CLI membaca variabel ini lewat `prisma.config.mjs`).
-- **Docker Compose** (`deploy/compose.yml`): `docker compose -f deploy/compose.yml --profile audit-db --profile migrate run --rm migrate`.
-- **Image saja:** `docker build --target migrate -t mcp-s3-migrate .` lalu `docker run --rm -e MCP_S3_AUDIT_DATABASE_URL=... mcp-s3-migrate`. Target default (`runtime`) tidak berisi Prisma CLI.
-- **Render:** isi `preDeployCommand` service dengan `npx prisma migrate deploy` jika service memakai target `migrate`, atau buat one-off job (Jobs) dari image `migrate` dengan command `npx prisma migrate deploy`. `MCP_S3_AUDIT_DATABASE_URL` harus tersedia di job itu. Jangan taruh migrasi di start command server.
-
-Mengubah skema: edit `prisma/schema.prisma`, lalu `npx prisma migrate dev --name <nama>` terhadap database development. Constraint `CHECK (result IN ('ok', 'error'))` dan kolom `id` bertipe `GENERATED ALWAYS AS IDENTITY` ada di SQL migrasi awal dan tidak bisa dinyatakan di schema Prisma; jangan hilang saat membuat migrasi baru. Client Prisma (`src/generated/prisma`) dibuat oleh `npm run build` atau `npm run db:generate`, tidak di-commit.
-
-#### Database dari versi lama
-
-Versi sebelum Prisma membuat tabel `mcp_s3_audit` sendiri. Tabel itu bukan `mcp_s3_audit_log`, jadi `migrate deploy` membuat tabel baru dan tabel lama tidak disentuh. Salin data jika perlu, lalu hapus tabel lama:
-
-```sql
-INSERT INTO mcp_s3_audit_log (time, tool, path, source, destination, result, code, bytes, duration_ms)
-SELECT time, tool, path, source, destination, result, code, bytes, duration_ms FROM mcp_s3_audit;
-DROP TABLE mcp_s3_audit;
+```bash
+grep '"result":"error"' /var/log/mcp-s3/audit-2026-11-30.txt
 ```
-
-Database kosong: cukup `migrate deploy`.
-
-```sql
--- Akses yang gagal dalam 24 jam terakhir
-SELECT time, tool, path, code FROM mcp_s3_audit_log
-WHERE result = 'error' AND time > now() - interval '1 day'
-ORDER BY time DESC;
-```
-
-Penyimpanan ke database bersifat best effort:
-
-- Tool tidak menunggu database. Server tetap start dan tool tetap jalan walau database mati.
-- Baris yang gagal disimpan **tidak dicoba ulang**. Salinannya hanya ada di stderr, dan server menulis `WARN` paling sering sekali per menit.
-- Paling banyak 1000 baris boleh menunggu database; selebihnya tidak disimpan.
-- Saat shutdown, server menunggu baris yang tertunda paling lama 3 detik.
-- Karakter NUL di `path` disimpan sebagai teks `\u0000`.
-- Server tidak menghapus baris lama. Retensi diatur di sisi database.
-
-Di `deploy/compose.yml` ada service `postgres` opsional. Set `MCP_S3_AUDIT_DB_PASSWORD` di shell, isi `MCP_S3_AUDIT_DATABASE_URL` di `deploy/mcp-s3.env` dengan password yang sama, jalankan migrasi sekali (lihat [Migrasi](#migrasi)), lalu `docker compose -f deploy/compose.yml --profile audit-db up -d --build`.
 
 ## Menjalankan test
 
 | Perintah | Isi | Butuh |
 | --- | --- | --- |
 | `npm test` | Unit test (`test/unit`): path jail, config, handler tool dengan S3 di-mock | Tidak butuh Docker atau akun AWS |
-| `npm run test:int` | `npm run build`, `docker compose up -d --wait`, lalu integration test (`test/integration`) ke MinIO dan PostgreSQL, termasuk uji policy least-privilege | Docker |
+| `npm run test:int` | `npm run build`, `docker compose up -d --wait`, lalu integration test (`test/integration`) ke dua MinIO, termasuk uji policy least-privilege | Docker |
 | `npm run test:e2e` | `npm run build`, MinIO, lalu e2e (`test/e2e`): menjalankan `dist/index.js` lewat MCP client stdio | Docker |
 | `npm run test:all` | Ketiganya berurutan | Docker |
 | `npm run lint` | ESLint, lalu `tsc --noEmit` untuk `src/` dan `test/` | - |
 | `npm run minio:down` | Menghentikan MinIO dan menghapus volume-nya | Docker |
 
-PostgreSQL test listen di `127.0.0.1:19432` (ganti dengan `POSTGRES_PORT`). MinIO dari `docker-compose.yml` hanya listen di `127.0.0.1:19000`, datanya di tmpfs (kosong setiap start), dan setiap file test membuat bucket unik sendiri. Test tidak pernah menyentuh AWS. Variabel `MINIO_PORT`, `MINIO_ENDPOINT`, `MINIO_ROOT_USER`, `MINIO_ROOT_PASSWORD`, dan `MINIO_IMAGE` bisa dipakai untuk mengganti port, endpoint, credential admin test, atau image MinIO.
+MinIO dari `docker-compose.yml` hanya listen di `127.0.0.1:19000`, dan instance kedua (provider kedua di test multi-provider, credential sendiri) di `127.0.0.1:19001` (`MINIO2_PORT`, `MINIO2_ENDPOINT`, `MINIO2_ROOT_USER`, `MINIO2_ROOT_PASSWORD`), datanya di tmpfs (kosong setiap start), dan setiap file test membuat bucket unik sendiri. Test tidak pernah menyentuh AWS. Variabel `MINIO_PORT`, `MINIO_ENDPOINT`, `MINIO_ROOT_USER`, `MINIO_ROOT_PASSWORD`, dan `MINIO_IMAGE` bisa dipakai untuk mengganti port, endpoint, credential admin test, atau image MinIO.
 
 ## Daftar tool
 
-Semua tool bersifat read-only. Annotation setiap tool: `readOnlyHint: true`, `destructiveHint: false`, `idempotentHint: true`, `openWorldHint: false`. Semua `path` relatif terhadap root; `""` berarti root. Contoh JSON di bawah diringkas; output asli adalah satu text content berisi JSON dengan indentasi 2 spasi.
+Semua tool bersifat read-only. Annotation setiap tool: `readOnlyHint: true`, `destructiveHint: false`, `idempotentHint: true`, `openWorldHint: false`. Semua `path` relatif terhadap root; `""` berarti root. `provider` wajib jika lebih dari satu provider dikonfigurasi (lihat [Beberapa provider](#beberapa-provider-multi-provider)). Contoh JSON di bawah diringkas; output asli adalah satu text content berisi JSON dengan indentasi 2 spasi.
 
 | Tool | Parameter | Hasil |
 | --- | --- | --- |
-| `list_objects` | `path=""`, `recursive=false`, `max_keys` (maks. `MCP_S3_MAX_LIST_KEYS`), `continuation_token` | JSON: `path`, `folders[]`, `files[]` (`path`, `size`, `last_modified`), `next_token` |
-| `get_object_info` | `path` (file, bukan root) | JSON: `path`, `size`, `content_type`, `last_modified`, `etag`, `metadata` |
-| `read_object` | `path`, `offset=0`, `length` (maks. `MCP_S3_MAX_READ_BYTES`) | Teks UTF-8, gambar sebagai image content, atau pemberitahuan "binary" |
-| `search_objects` | `path=""`, `pattern` (glob), `max_results` (maks. `MCP_S3_MAX_LIST_KEYS`) | JSON: `path`, `pattern`, `matches[]`, `truncated`, dan `note` jika terpotong |
+| `list_providers` | - | JSON: `providers[]` (`name`), `root_mode`, `roots[]` (hanya multi-root) |
+| `list_objects` | `provider`, `path=""`, `recursive=false`, `max_keys` (maks. `MCP_S3_MAX_LIST_KEYS`), `continuation_token` | JSON: `path`, `folders[]`, `files[]` (`path`, `size`, `last_modified`, `url` jika `include_urls`), `next_token` |
+| `get_object_info` | `provider`, `path` (file, bukan root) | JSON: `path`, `size`, `content_type`, `last_modified`, `etag`, `metadata` |
+| `read_object` | `provider`, `path`, `offset=0`, `length` (maks. `MCP_S3_MAX_READ_BYTES`) | Teks UTF-8, gambar sebagai image content, atau pemberitahuan "binary" |
+| `search_objects` | `provider`, `path=""`, `pattern` (glob), `max_results` (maks. `MCP_S3_MAX_LIST_KEYS`) | JSON: `path`, `pattern`, `matches[]`, `truncated`, dan `note` jika terpotong |
 
 ### `list_objects`
 

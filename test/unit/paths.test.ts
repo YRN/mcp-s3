@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { PathOutsideRootError, resolveKey, toRelative } from "../../src/paths.js";
+import { collapsePrefixes, createJail, multiJail, PathOutsideRootError, resolveKey, singleJail, toRelative } from "../../src/paths.js";
 
 const ROOT = "claude-workspace/";
 const ROOT_BYTES = Buffer.byteLength(ROOT, "utf8");
@@ -297,5 +297,182 @@ describe("toRelative", () => {
 
   it("round-trips folder keys produced with dir=true", () => {
     expect(toRelative(ROOT, resolveKey(ROOT, "sub", { dir: true }))).toBe("sub/");
+  });
+});
+
+describe("collapsePrefixes", () => {
+  it("dedupes, sorts, and drops nested prefixes", () => {
+    expect(collapsePrefixes(["b/", "a/b/", "a/", "a/", "a/b/c/"])).toEqual(["a/", "b/"]);
+  });
+
+  it("keeps siblings that share a string prefix", () => {
+    expect(collapsePrefixes(["agent/", "agent-backup/"])).toEqual(["agent-backup/", "agent/"]);
+  });
+
+  it("is order independent and handles empty input", () => {
+    expect(collapsePrefixes(["x/", "y/z/", "y/"])).toEqual(collapsePrefixes(["y/", "y/z/", "x/"]));
+    expect(collapsePrefixes([])).toEqual([]);
+  });
+});
+
+describe("multiJail", () => {
+  const jail = multiJail(["agent/", "teams/data/"]);
+
+  function multiRejection(path: string, opts?: { dir?: boolean }): PathOutsideRootError {
+    try {
+      jail.resolve(path, opts);
+    } catch (err) {
+      if (err instanceof PathOutsideRootError) return err;
+      throw new Error(`expected PathOutsideRootError for ${JSON.stringify(path)}, got ${String(err)}`, { cause: err });
+    }
+    throw new Error(`expected ${JSON.stringify(path)} to be rejected, but it resolved`);
+  }
+
+  it("is in multi mode with sorted, collapsed prefixes", () => {
+    const j = multiJail(["teams/data/", "agent/", "agent/sub/"]);
+    expect(j.mode).toBe("multi");
+    expect(j.prefixes).toEqual(["agent/", "teams/data/"]);
+  });
+
+  it("rejects an empty or malformed prefix list (programming error)", () => {
+    expect(() => multiJail([])).toThrow();
+    expect(() => multiJail([""])).toThrow();
+    expect(() => multiJail(["agent"])).toThrow();
+  });
+
+  it.each([
+    ["agent/a.txt", undefined, "agent/a.txt"],
+    ["/agent/a.txt", undefined, "agent/a.txt"],
+    ["agent/sub/b.txt", undefined, "agent/sub/b.txt"],
+    ["agent", { dir: true }, "agent/"],
+    ["agent/", { dir: true }, "agent/"],
+    ["agent/sub", { dir: true }, "agent/sub/"],
+    ["teams/data/x.csv", undefined, "teams/data/x.csv"],
+    ["teams/data", { dir: true }, "teams/data/"],
+    ["agent/%2e%2e/x", undefined, "agent/%2e%2e/x"],
+    ["agent/dok\u00fcmen \u00e9/\u{1F600}.txt", undefined, "agent/dok\u00fcmen \u00e9/\u{1F600}.txt"],
+    ["agent/with space/a b.txt", undefined, "agent/with space/a b.txt"],
+  ] as const)("resolves %j (%j) to %j", (input, opts, expected) => {
+    expect(jail.resolve(input, opts)).toBe(expected);
+  });
+
+  it("a trailing '/' is dropped without dir, like in single mode (agent/ as a file is 'agent')", () => {
+    expect(multiRejection("agent/").message).toBe("outside root");
+    expect(resolveKey(ROOT, "sub/")).toBe(`${ROOT}sub`);
+  });
+
+  it("'agent' as a file is outside (it is not agent/)", () => {
+    expect(multiRejection("agent").message).toBe("outside root");
+  });
+
+  it.each([
+    "agent-backup/x",
+    "agent-backup/",
+    "agentx/a.txt",
+    "ag",
+    "ag/x",
+    "agen",
+    "outside/secret.txt",
+    "other/agent/a.txt",
+    "teams/other.txt",
+    "teams/datax/y",
+    "Agent/a.txt",
+  ])("rejects %j as outside root", (path) => {
+    expect(multiRejection(path).message).toBe("outside root");
+    expect(multiRejection(path, { dir: true }).message).toBe("outside root");
+  });
+
+  it("'teams/' (parent of an allowed prefix) is outside", () => {
+    expect(multiRejection("teams/", { dir: true }).message).toBe("outside root");
+    expect(multiRejection("teams", { dir: true }).message).toBe("outside root");
+    expect(multiRejection("teams/").message).toBe("outside root");
+  });
+
+  it.each([
+    ["..", "relative segment"],
+    ["../agent/a.txt", "relative segment"],
+    ["agent/../outside/secret.txt", "relative segment"],
+    ["agent/./a.txt", "relative segment"],
+    [".", "relative segment"],
+    ["agent//a.txt", "empty segment"],
+    ["agent\\a.txt", "backslash not allowed"],
+    ["agent/a\\b", "backslash not allowed"],
+    ["agent/a\x00b", "invalid character"],
+    ["agent/a\x7fb", "invalid character"],
+    ["agent/\ud800", "invalid character"],
+  ])("rejects %j (%s)", (path, reason) => {
+    expect(multiRejection(path).message).toBe(reason);
+  });
+
+  it("rejection messages never contain a prefix", () => {
+    for (const path of ["outside/x", "..", "agent//x", "agent-backup/x"]) {
+      const msg = multiRejection(path).message;
+      expect(msg).not.toContain("agent");
+      expect(msg).not.toContain("teams");
+    }
+  });
+
+  it("empty path is the virtual root (null), with or without dir", () => {
+    expect(jail.resolve("")).toBeNull();
+    expect(jail.resolve("", { dir: true })).toBeNull();
+    expect(jail.resolve("/")).toBeNull();
+    expect(jail.resolve("//", { dir: true })).toBeNull();
+  });
+
+  it("enforces the 1024-byte key limit (multi-byte aware)", () => {
+    const fill = (n: number) => "a".repeat(n);
+    const okPath = `agent/${fill(1024 - 6)}`;
+    expect(jail.resolve(okPath)).toBe(okPath);
+    expect(multiRejection(`${okPath}a`).message).toBe("key too long");
+    // 2-byte chars: 512 chars = 1024 bytes after "agent/" is too much.
+    expect(multiRejection(`agent/${"\u00e9".repeat(512)}`).message).toBe("key too long");
+    // dir=true adds a trailing "/", pushing an exact-fit path over.
+    expect(multiRejection(okPath, { dir: true }).message).toBe("key too long");
+  });
+
+  it("relative() keeps keys inside the allowlist and drops the rest", () => {
+    expect(jail.relative("agent/a.txt")).toBe("agent/a.txt");
+    expect(jail.relative("agent/")).toBe("agent/");
+    expect(jail.relative("teams/data/x")).toBe("teams/data/x");
+    expect(jail.relative("agent-backup/leak.txt")).toBeNull();
+    expect(jail.relative("teams/other.txt")).toBeNull();
+    expect(jail.relative("outside/secret.txt")).toBeNull();
+    expect(jail.relative("agent")).toBeNull();
+    expect(jail.relative("")).toBeNull();
+  });
+
+  it("isRootKey is true only for the allowed prefixes themselves", () => {
+    expect(jail.isRootKey("agent/")).toBe(true);
+    expect(jail.isRootKey("teams/data/")).toBe(true);
+    expect(jail.isRootKey("agent/sub/")).toBe(false);
+    expect(jail.isRootKey("agent/a.txt")).toBe(false);
+    expect(jail.isRootKey("teams/")).toBe(false);
+  });
+
+  it("nested prefixes collapse: the parent covers the child", () => {
+    const j = multiJail(["agent/sub/", "agent/"]);
+    expect(j.resolve("agent/other/x")).toBe("agent/other/x");
+    expect(j.isRootKey("agent/sub/")).toBe(false);
+  });
+});
+
+describe("singleJail / createJail", () => {
+  it("singleJail behaves exactly like resolveKey/toRelative", () => {
+    const jail = singleJail(ROOT);
+    expect(jail.mode).toBe("single");
+    expect(jail.prefixes).toEqual([ROOT]);
+    expect(jail.resolve("")).toBe(ROOT);
+    expect(jail.resolve("a/b.txt")).toBe(`${ROOT}a/b.txt`);
+    expect(jail.resolve("sub", { dir: true })).toBe(`${ROOT}sub/`);
+    expect(() => jail.resolve("../x")).toThrow(PathOutsideRootError);
+    expect(jail.relative(`${ROOT}a.txt`)).toBe("a.txt");
+    expect(jail.relative("claude-workspace-backup/leak.txt")).toBeNull();
+    expect(jail.isRootKey(ROOT)).toBe(true);
+    expect(jail.isRootKey(`${ROOT}a.txt`)).toBe(false);
+  });
+
+  it("createJail picks single when rootPrefix is set, multi otherwise", () => {
+    expect(createJail({ rootPrefix: ROOT, rootPrefixes: [] }).mode).toBe("single");
+    expect(createJail({ rootPrefix: undefined, rootPrefixes: ["agent/"] }).mode).toBe("multi");
   });
 });

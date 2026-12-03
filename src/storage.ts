@@ -9,9 +9,11 @@ import {
   type S3ClientConfig,
 } from "@aws-sdk/client-s3";
 
-import type { Config } from "./config.js";
+import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
+
 import { httpStatusOf } from "./errors.js";
 import type { ResolvedKey } from "./paths.js";
+import type { Secret } from "./secret.js";
 
 /**
  * The only module allowed to talk to S3. Every method takes keys produced by
@@ -106,10 +108,32 @@ export const S3_REQUEST_TIMEOUT_MS = 30_000;
 /** Give up on a response whose socket has been idle (e.g. a stalled body) for this long. */
 export const S3_SOCKET_TIMEOUT_MS = 30_000;
 
-export function createS3Client(config: Pick<Config, "region" | "endpoint" | "forcePathStyle">): S3Client {
+/** Settings that one S3 client is built from (a ProviderConfig has all of them). */
+export interface ClientSettings {
+  region: string;
+  endpoint?: string | undefined;
+  forcePathStyle: boolean;
+  /** Explicit credentials; both or neither. When set, nothing from the global environment is used. */
+  accessKeyId?: Secret | undefined;
+  secretAccessKey?: Secret | undefined;
+  /** Shared-config profile; used instead of the global AWS_PROFILE / AWS_ACCESS_KEY_ID variables. */
+  profile?: string | undefined;
+}
+
+/** Client that signs view links: same credentials, but the endpoint a browser can reach. */
+export function createSignerClient(settings: ClientSettings & { publicEndpoint?: string | undefined }): S3Client {
+  return createS3Client({ ...settings, endpoint: settings.publicEndpoint ?? settings.endpoint });
+}
+
+/**
+ * One S3 client for one provider. Credentials are fixed per client: explicit keys, or a named
+ * profile, or (neither given) the SDK default chain. Because every provider gets its own client,
+ * credentials of one provider are never sent to the endpoint of another.
+ */
+export function createS3Client(settings: ClientSettings): S3Client {
   const clientConfig: S3ClientConfig = {
-    region: config.region,
-    forcePathStyle: config.forcePathStyle,
+    region: settings.region,
+    forcePathStyle: settings.forcePathStyle,
     requestHandler: {
       connectionTimeout: S3_CONNECTION_TIMEOUT_MS,
       requestTimeout: S3_REQUEST_TIMEOUT_MS,
@@ -117,7 +141,15 @@ export function createS3Client(config: Pick<Config, "region" | "endpoint" | "for
       socketTimeout: S3_SOCKET_TIMEOUT_MS,
     },
   };
-  if (config.endpoint !== undefined) clientConfig.endpoint = config.endpoint;
+  if (settings.endpoint !== undefined) clientConfig.endpoint = settings.endpoint;
+  if (settings.accessKeyId !== undefined && settings.secretAccessKey !== undefined) {
+    clientConfig.credentials = {
+      accessKeyId: settings.accessKeyId.reveal(),
+      secretAccessKey: settings.secretAccessKey.reveal(),
+    };
+  } else if (settings.profile !== undefined) {
+    clientConfig.profile = settings.profile;
+  }
   return new S3Client(clientConfig);
 }
 
@@ -188,10 +220,20 @@ async function readAtMost(body: Body, limit: number): Promise<Uint8Array> {
 export class Storage {
   private readonly client: S3Client;
   private readonly bucket: string;
+  private readonly signer: S3Client;
 
-  constructor(client: S3Client, bucket: string) {
+  constructor(client: S3Client, bucket: string, signer: S3Client = client) {
     this.client = client;
     this.bucket = bucket;
+    this.signer = signer;
+  }
+
+  /**
+   * A time-limited GET link for one object. Nothing is sent to S3: the URL is signed locally.
+   * The URL contains the bucket and the full key, so it is never logged or audited.
+   */
+  presignGet(key: ResolvedKey, ttlSeconds: number): Promise<string> {
+    return getSignedUrl(this.signer, new GetObjectCommand({ Bucket: this.bucket, Key: key }), { expiresIn: ttlSeconds });
   }
 
   /** One page of ListObjectsV2 under `prefix`. */

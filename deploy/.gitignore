@@ -1,2 +1,4 @@
 # Real deployment environment (contains secrets)
 mcp-s3.env
+# Settings for public-tunnel.sh (contains secrets)
+tunnel.env

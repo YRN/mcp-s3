@@ -1045,7 +1045,7 @@ describe("/mcp", () => {
     expect(res.headers.get("access-control-allow-headers")).toContain("Authorization");
   });
 
-  it("initialize, then tools/list returns only the four read tools with read-only annotations", async () => {
+  it("initialize, then tools/list returns only the five read tools with read-only annotations", async () => {
     const a = await app();
     const id = await publicClient(a);
     const t = await a.oauth.obtainTokens(id, LOOPBACK_REDIRECT);
@@ -1060,7 +1060,7 @@ describe("/mcp", () => {
     const list = await a.oauth.mcp(t.access, "tools/list", {}, 2);
     expect(list.status).toBe(200);
     const tools = (list.json?.result as { tools: { name: string; annotations: Record<string, unknown> }[] }).tools;
-    expect(tools.map((x) => x.name).sort()).toEqual(["get_object_info", "list_objects", "read_object", "search_objects"]);
+    expect(tools.map((x) => x.name).sort()).toEqual(["get_object_info", "list_objects", "list_providers", "read_object", "search_objects"]);
     for (const tool of tools) {
       expect(tool.annotations).toEqual({ readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false });
     }

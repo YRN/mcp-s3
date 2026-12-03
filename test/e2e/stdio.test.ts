@@ -32,7 +32,7 @@ import {
 } from "../helpers/minio.js";
 
 const SERVER_ENTRY = join(PROJECT_DIR, "dist", "index.js");
-const READ_TOOLS = ["get_object_info", "list_objects", "read_object", "search_objects"];
+const READ_TOOLS = ["get_object_info", "list_objects", "list_providers", "read_object", "search_objects"];
 const WRITE_OR_DELETE_TOOLS = ["write_object", "create_folder", "copy_object", "delete_object", "move_object"];
 
 let admin: S3Client;
@@ -299,7 +299,7 @@ describe("e2e over stdio (node dist/index.js)", () => {
     expectNoLeak(result);
     expectToolError(await s.call("read_object", { path: "missing.txt" }), "AccessDenied");
     const { tools } = await s.client.listTools();
-    expect(tools).toHaveLength(4);
+    expect(tools).toHaveLength(5);
   });
 
   it("6. stdout carries only JSON-RPC messages, even with DEBUG logging and errors", async () => {
@@ -401,7 +401,7 @@ describe("e2e over stdio (node dist/index.js)", () => {
 describe("e2e: startup log and MCP_S3_TOKEN_KEY", () => {
   const KEY_K = randomBytes(32).toString("base64");
   const KEY_OTHER = randomBytes(32).toString("base64");
-  const READ_TOOL_LIST = '"tools":"list_objects,get_object_info,read_object,search_objects"';
+  const READ_TOOL_LIST = '"tools":"list_providers,list_objects,get_object_info,read_object,search_objects"';
 
   async function startedLog(overrides: Record<string, string | undefined>): Promise<string> {
     const proc = spawnServer(overrides);

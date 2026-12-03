@@ -38,7 +38,7 @@ import {
 const BUCKET = "acme-secret-bucket-7f3a";
 const ROOT = "claude-workspace/";
 
-const READ_TOOLS = ["get_object_info", "list_objects", "read_object", "search_objects"];
+const READ_TOOLS = ["get_object_info", "list_objects", "list_providers", "read_object", "search_objects"];
 const WRITE_TOOLS = ["write_object", "create_folder", "copy_object"];
 const DELETE_TOOLS = ["delete_object", "move_object"];
 
@@ -113,7 +113,7 @@ function rangeLength(range: unknown): number {
 // ---------------------------------------------------------------------------
 
 describe("tool registration", () => {
-  it("default config (read-only) lists exactly the four read tools", async () => {
+  it("default config (read-only) lists exactly the five read tools", async () => {
     const { h } = await setup();
     const { tools } = await h.listTools();
     expect(tools.map((t) => t.name).sort()).toEqual(READ_TOOLS);

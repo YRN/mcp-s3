@@ -1,4 +1,4 @@
-# MinIO and PostgreSQL for integration and e2e tests (npm run test:int / test:e2e).
+# Two MinIO instances (second one for multi-provider tests) for integration and e2e tests (npm run test:int / test:e2e).
 #
 # The official minio/minio images are no longer published for the community edition, so this
 # uses pgsty/minio, a maintained build of the same AGPL MinIO server (ships minio + mc).
@@ -29,20 +29,21 @@ services:
       retries: 30
       start_period: 5s
 
-  # Audit log database. Data on tmpfs, like MinIO.
-  postgres:
-    image: ${POSTGRES_IMAGE:-postgres:16-alpine}
+  # Second, independent MinIO (own credentials, own data): plays the second provider in
+  # multi-provider tests. Tests read MINIO2_ENDPOINT (default http://127.0.0.1:19001).
+  minio2:
+    image: ${MINIO_IMAGE:-pgsty/minio:RELEASE.2026-08-04T00-00-00Z@sha256:b6bfe7239bfc83fb90d31612d9704d86039dd714f7904b3f1ad68f211e602372}
+    command: ["server", "/data", "--address", ":9000", "--console-address", ":9001"]
     environment:
-      POSTGRES_USER: mcp_s3
-      POSTGRES_PASSWORD: mcp-s3-test-secret
-      POSTGRES_DB: mcp_s3
+      MINIO_ROOT_USER: ${MINIO2_ROOT_USER:-mcp-s3-admin-two}
+      MINIO_ROOT_PASSWORD: ${MINIO2_ROOT_PASSWORD:-mcp-s3-admin-secret-two}
+      MINIO_BROWSER: "off"
     ports:
-      - "127.0.0.1:${POSTGRES_PORT:-19432}:5432"
+      - "127.0.0.1:${MINIO2_PORT:-19001}:9000"
     tmpfs:
-      - /var/lib/postgresql/data
+      - /data
     healthcheck:
-      # -h 127.0.0.1: the temporary server used during initialization does not listen on TCP.
-      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "mcp_s3", "-d", "mcp_s3"]
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:9000/minio/health/ready"]
       interval: 2s
       timeout: 3s
       retries: 30

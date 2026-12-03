@@ -1,15 +1,17 @@
 #!/usr/bin/env node
+import { resolve } from "node:path";
+
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 
 import { setAuditStore } from "./audit.js";
-import { PostgresAuditStore } from "./auditDb.js";
+import { FileAuditStore } from "./auditFile.js";
 import { ConfigError, loadConfig, type Config } from "./config.js";
 import { errorLogFields } from "./errors.js";
 import { startHttpServer } from "./http/app.js";
 import { isLoopbackBindHost, loadHttpConfig, type HttpConfig } from "./http/config.js";
 import { log, setLogLevel } from "./logger.js";
 import { buildServer, SERVER_VERSION } from "./server.js";
-import { createS3Client, Storage } from "./storage.js";
+import { ProviderRegistry } from "./providers.js";
 
 // stdout carries the MCP stdio protocol. Nothing in this process may write to it except the
 // transport; every log line goes to stderr.
@@ -65,14 +67,14 @@ async function main(): Promise<void> {
 }
 
 /**
- * Save audit records to PostgreSQL too when MCP_S3_AUDIT_DATABASE_URL is set. The server does
- * not wait for the database: an unreachable one only produces warnings.
+ * Also append audit records to the daily file in MCP_S3_AUDIT_LOG_DIR when it is set. Writing is
+ * best effort: a failing disk only produces one warning.
  */
-function startAuditStore(config: Config): PostgresAuditStore | undefined {
-  if (config.auditDatabaseUrl === undefined) return undefined;
-  const store = PostgresAuditStore.connect(config.auditDatabaseUrl);
+function startAuditStore(config: Config): FileAuditStore | undefined {
+  if (config.auditLogDir === undefined) return undefined;
+  const store = new FileAuditStore(resolve(config.auditLogDir));
+  store.init();
   setAuditStore(store);
-  void store.init();
   return store;
 }
 
@@ -81,7 +83,8 @@ async function runStdio(config: Config): Promise<void> {
     log.warn("MCP_S3_ALLOW_DELETE=true has no effect while MCP_S3_READ_ONLY=true");
   }
 
-  const { server, registered, tools } = buildServer(config);
+  const providers = ProviderRegistry.fromConfig(config);
+  const { server, registered, tools } = buildServer(config, { providers });
   const auditStore = startAuditStore(config);
   const transport = new StdioServerTransport();
 
@@ -111,7 +114,7 @@ async function runStdio(config: Config): Promise<void> {
 
   await server.connect(transport);
 
-  // Never log the bucket name, root prefix, endpoint, credentials, or the token key.
+  // Never log bucket names, the root prefix, endpoints, credentials, or the token key.
   log.info("server started", {
     version: SERVER_VERSION,
     transport: config.transport,
@@ -121,15 +124,16 @@ async function runStdio(config: Config): Promise<void> {
     deleteTools: registered.delete,
     tools: tools.join(","),
     tokenKey: config.tokenKey === undefined ? "random per process" : "MCP_S3_TOKEN_KEY",
-    auditDatabase: auditStore !== undefined,
+    providers: providers.names.join(","),
+    auditFile: auditStore !== undefined,
   });
 }
 
 async function runHttp(config: Config, http: HttpConfig): Promise<void> {
-  // One Storage (one S3Client, one connection pool) shared by every HTTP request.
-  const storage = new Storage(createS3Client(config), config.bucket);
-  const { registered, tools } = buildServer(config, { storage });
-  const server = await startHttpServer({ config, http, storage });
+  // One Storage per provider (one S3Client, one connection pool each) shared by every HTTP request.
+  const providers = ProviderRegistry.fromConfig(config);
+  const { registered, tools } = buildServer(config, { providers });
+  const server = await startHttpServer({ config, http, providers });
   const auditStore = startAuditStore(config);
 
   let closing = false;
@@ -137,7 +141,7 @@ async function runHttp(config: Config, http: HttpConfig): Promise<void> {
     if (closing) return;
     closing = true;
     log.info("shutting down", { reason });
-    // Pending audit rows get a bounded time to be saved before the process exits.
+    // Buffered audit lines get a bounded time to be saved before the process exits.
     const exit = (): void => {
       void Promise.resolve(auditStore?.close()).finally(() => process.exit(0));
     };
@@ -171,7 +175,8 @@ async function runHttp(config: Config, http: HttpConfig): Promise<void> {
     dynamicRegistration: http.dynamicRegistration,
     trustProxyHops: http.trustProxyHops,
     tokenKey: "MCP_S3_TOKEN_KEY",
-    auditDatabase: auditStore !== undefined,
+    providers: providers.names.join(","),
+    auditFile: auditStore !== undefined,
   });
 
   if (!isLoopbackBindHost(http.host) && http.publicUrl.protocol === "http:") {

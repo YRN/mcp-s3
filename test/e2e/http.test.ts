@@ -39,7 +39,7 @@ import {
 } from "../helpers/oauth.js";
 
 const SERVER_ENTRY = join(PROJECT_DIR, "dist", "index.js");
-const READ_TOOLS = ["get_object_info", "list_objects", "read_object", "search_objects"];
+const READ_TOOLS = ["get_object_info", "list_objects", "list_providers", "read_object", "search_objects"];
 const TOKEN_KEY = randomBytes(32).toString("base64");
 
 let admin: S3Client;
